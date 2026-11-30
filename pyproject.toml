@@ -1,0 +1,76 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pred-market-analyzer"
+version = "0.1.0"
+description = "Distributional ladder + log-odds ensemble + opening-quote sniper system for threshold-ladder prediction markets (Kalshi & Polymarket CLOB)."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Pred Market Analyzer Contributors" }]
+keywords = [
+    "prediction-markets",
+    "algorithmic-trading",
+    "kalshi",
+    "polymarket",
+    "probabilistic-forecasting",
+    "xgboost",
+    "pytorch",
+    "crps",
+    "brier-score",
+]
+
+dependencies = [
+    "pydantic>=2.7,<3.0",
+    "numpy>=1.26,<3.0",
+    "scipy>=1.12,<2.0",
+    "httpx>=0.27,<1.0",
+    "websockets>=12.0,<15.0",
+    "scikit-learn>=1.4,<2.0",
+    "xgboost>=2.1,<4.0",
+    "torch>=2.2,<3.0",
+]
+
+[project.optional-dependencies]
+polymarket = [
+    "py-clob-client>=0.17.0",
+]
+dev = [
+    "pytest>=8.2,<9.0",
+    "pytest-asyncio>=0.23,<1.0",
+    "ruff>=0.5,<1.0",
+    "mypy>=1.10,<2.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.2,<9.0",
+    "pytest-asyncio>=0.23,<1.0",
+    "ruff>=0.5,<1.0",
+    "mypy>=1.10,<2.0",
+]
+
+[project.scripts]
+pred-market-sniper = "src.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+addopts = "-v --tb=short"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+strict = false
+warn_unused_ignores = true
+ignore_missing_imports = true

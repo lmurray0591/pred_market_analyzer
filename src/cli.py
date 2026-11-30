@@ -1,0 +1,557 @@
+"""Command-line interface with --dry-run enabled by default and explicit live safety gating."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+from datetime import UTC, datetime, timedelta
+
+import numpy as np
+
+from src.backtest.engine import (
+    EventDrivenBacktester,
+    HistoricalEventReplay,
+    build_synthetic_opening_books,
+)
+from src.data.features import DisagreementFeatureBuilder
+from src.data.feeds import SyntheticWeatherGenerator
+from src.data.live_feeds import PublicNOAAWeatherFeed, resolve_station
+from src.execution.adapter import KalshiAdapter, PaperExchangeAdapter
+from src.execution.edge import EdgeCalculator, KalshiFeeModel
+from src.execution.sniper import OpeningQuoteSniper
+from src.models.base import DEFAULT_DELTAS
+from src.models.benchmark_feed import GaussianBenchmarkAdapter, NBMStationBulletinParser
+from src.models.ensemble import DEFAULT_ENSEMBLE_WEIGHTS, LogOddsEnsemble, evaluate_calibration
+from src.models.ladder_xgb import LadderXGBModel
+from src.models.nn_model import LadderMLPModel
+from src.schemas import (
+    LIVE_TRADING_CONFIRMATION_PHRASE,
+    ExchangeName,
+    ForecastDistribution,
+    MarketRung,
+    OrderbookSnapshot,
+    RiskLimits,
+    SniperConfig,
+    TradingMode,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="pred-market-sniper",
+        description=(
+            "Distributional threshold-ladder forecasting & opening-quote sniper "
+            "(defaults strictly to --dry-run paper trading)."
+        ),
+    )
+    parser.add_argument(
+        "command",
+        choices=["backtest", "snipe-demo", "live-dry-run"],
+        default="backtest",
+        nargs="?",
+        help="Execution workflow to run (default: backtest).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        dest="dry_run",
+        action="store_true",
+        default=True,
+        help="Run in paper-trading / dry-run mode (enabled by default).",
+    )
+    parser.add_argument(
+        "--live",
+        dest="dry_run",
+        action="store_false",
+        help=(
+            "Attempt LIVE trading mode (requires explicit credentials and "
+            f"--confirm-live-trading='{LIVE_TRADING_CONFIRMATION_PHRASE}')."
+        ),
+    )
+    parser.add_argument(
+        "--confirm-live-trading",
+        default="",
+        help="Explicit live-trading confirmation phrase.",
+    )
+    parser.add_argument(
+        "--min-net-edge",
+        type=float,
+        default=0.10,
+        help="Minimum required net edge after taker fees (default: 0.10 = 10%%).",
+    )
+    parser.add_argument(
+        "--max-lots",
+        type=int,
+        default=100,
+        help="Maximum contracts per trade/rung (default: 100).",
+    )
+    parser.add_argument(
+        "--daily-max-loss",
+        type=float,
+        default=500.0,
+        help="Daily max-loss kill switch in USD (default: 500.0).",
+    )
+    parser.add_argument(
+        "--events",
+        type=int,
+        default=360,
+        help="Number of synthetic hourly events for demo backtest (default: 360).",
+    )
+    parser.add_argument(
+        "--series",
+        default="KXTEMPLAXHS",
+        help=(
+            "Kalshi hourly temperature series or ICAO station for live-dry-run "
+            "(e.g., KXTEMPLAXHS/KLAX, KXTEMPNYCHS/KNYC, KXTEMPCHIHS/KORD, KXTEMPMIAH/KMIA)."
+        ),
+    )
+    parser.add_argument(
+        "--event-id",
+        default="",
+        help="Optional explicit Kalshi event ticker for live-dry-run (auto-discovered if omitted).",
+    )
+    parser.add_argument(
+        "--polls",
+        type=int,
+        default=2,
+        help="Number of live public Kalshi orderbook poll cycles for live-dry-run (default: 2).",
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=2.0,
+        help="Seconds between live Kalshi orderbook poll cycles (default: 2.0).",
+    )
+    parser.add_argument(
+        "--snipe-window",
+        type=float,
+        default=3600.0,
+        help="Snipe window in seconds from market open for live-dry-run (default: 3600s).",
+    )
+    parser.add_argument(
+        "--benchmark-only",
+        action="store_true",
+        default=False,
+        help="In live-dry-run, forecast purely from live NOAA NBM + HRRR without demo XGB/MLP.",
+    )
+    return parser
+
+
+def run_synthetic_backtest(
+    n_events: int,
+    risk_limits: RiskLimits,
+) -> None:
+    """Train Ladder XGB + PyTorch MLP + NBM Benchmark -> LogOddsEnsemble and run OOS backtest."""
+    gen = SyntheticWeatherGenerator(station_id="KLAX", seed=42)
+    dataset = gen.generate(n_events=n_events)
+
+    builder = DisagreementFeatureBuilder()
+    X = builder.transform_batch(dataset.snapshots)
+    y = dataset.realized_deltas
+    refs = np.array([s.live.actual_value for s in dataset.snapshots], dtype=np.float64)
+
+    split = int(0.6 * n_events)
+    X_train, y_train = X[:split], y[:split]
+    X_test, y_test = X[split:], y[split:]
+    test_snaps = dataset.snapshots[split:]
+
+    ladder = LadderXGBModel(deltas=DEFAULT_DELTAS, xgb_params={"n_estimators": 60, "max_depth": 3})
+    ladder.fit(X_train, y_train)
+
+    nn_model = LadderMLPModel(deltas=DEFAULT_DELTAS, epochs=40, batch_size=32)
+    nn_model.fit(X_train, y_train)
+
+    surv_ladder = ladder.predict_survival(X_test)
+    surv_nn = nn_model.predict_survival(X_test)
+    surv_nbm = NBMStationBulletinParser.batch_survival_from_normal(
+        means=dataset.benchmark_means[split:],
+        stds=dataset.benchmark_stds[split:],
+        reference_values=refs[split:],
+        deltas=DEFAULT_DELTAS,
+    )
+
+    ensemble = LogOddsEnsemble(weights=DEFAULT_ENSEMBLE_WEIGHTS)
+    surv_blend, _ = ensemble.blend_survival_arrays(
+        {"ladder": surv_ladder, "nn": surv_nn, "benchmark": surv_nbm}
+    )
+
+    cal_ladder = evaluate_calibration(surv_ladder, DEFAULT_DELTAS, y_test)
+    cal_nn = evaluate_calibration(surv_nn, DEFAULT_DELTAS, y_test)
+    cal_nbm = evaluate_calibration(surv_nbm, DEFAULT_DELTAS, y_test)
+    cal_blend = evaluate_calibration(surv_blend, DEFAULT_DELTAS, y_test)
+
+    replays: list[HistoricalEventReplay] = []
+    for i, snap in enumerate(test_snaps):
+        open_time = snap.target_time - timedelta(hours=1)
+        dist_l = ladder.predict_distribution(
+            X_test[i], event_id=snap.event_id, reference_value=snap.live.actual_value
+        )
+        dist_n = nn_model.predict_distribution(
+            X_test[i], event_id=snap.event_id, reference_value=snap.live.actual_value
+        )
+        dist_b = GaussianBenchmarkAdapter(
+            mean=float(dataset.benchmark_means[split + i]),
+            std=float(dataset.benchmark_stds[split + i]),
+        ).to_distribution(
+            event_id=snap.event_id,
+            reference_value=snap.live.actual_value,
+            deltas=DEFAULT_DELTAS,
+        )
+        blended_dist = ensemble.blend_distributions(
+            {"ladder": dist_l, "nn": dist_n, "benchmark": dist_b}
+        )
+        books = build_synthetic_opening_books(
+            event_id=snap.event_id,
+            open_time=open_time,
+            reference_value=snap.live.actual_value,
+            deltas=list(DEFAULT_DELTAS),
+            mm_mean=snap.baseline.target_value_forecast,
+            mm_std=1.0,
+            half_spread=0.02,
+            lot_depth=risk_limits.max_lots_per_trade,
+        )
+        replays.append(
+            HistoricalEventReplay(
+                event_id=snap.event_id,
+                open_time=open_time,
+                settlement_time=snap.target_time,
+                realized_value=float(dataset.realized_values[split + i]),
+                forecast=blended_dist,
+                orderbook_snapshots=books,
+            )
+        )
+
+    backtester = EventDrivenBacktester(fee_model=KalshiFeeModel(), risk_limits=risk_limits)
+    report = backtester.run(replays)
+
+    print("=== Probabilistic Calibration (Out-of-Sample) ===")
+    print(f"Ladder XGB : Brier={cal_ladder.brier_score:.4f} | CRPS={cal_ladder.crps:.4f}")
+    print(f"PyTorch NN : Brier={cal_nn.brier_score:.4f} | CRPS={cal_nn.crps:.4f}")
+    print(f"NBM Bench  : Brier={cal_nbm.brier_score:.4f} | CRPS={cal_nbm.crps:.4f}")
+    print(f"Log-Odds   : Brier={cal_blend.brier_score:.4f} | CRPS={cal_blend.crps:.4f}")
+    print("\n=== Event-Driven Opening-Quote Sniper Backtest ===")
+    print(f"Events: {report.total_events} | Trades: {report.total_trades} | Contracts: {report.total_contracts}")
+    print(
+        f"Gross P&L: ${report.gross_pnl_usd:,.2f} | Fees: ${report.total_fees_usd:,.2f} | "
+        f"Net P&L: ${report.net_pnl_usd:,.2f}"
+    )
+    print(
+        f"Win Rate: {report.win_rate:.1%} | Profitable Days: {report.profitable_day_rate:.1%} | "
+        f"Daily Sharpe: {report.daily_sharpe:.2f} (Ann: {report.annualized_sharpe:.2f})"
+    )
+    print(
+        f"Max Drawdown: ${report.max_drawdown_usd:,.2f} | "
+        f"Edge-vs-Realized r={report.edge_realized_corr_pearson}"
+    )
+
+
+async def run_snipe_demo(config: SniperConfig) -> None:
+    """Demonstrate the async pre-cached OpeningQuoteSniper loop in paper-trading mode."""
+    event_id = "KXTEMP-KLAX-DEMO-08"
+    open_time = datetime.now(UTC)
+    ref_temp = 70.0
+    deltas = list(DEFAULT_DELTAS)
+    rungs = [
+        MarketRung(
+            market_id=f"{event_id}-T{int(ref_temp + k)}",
+            event_id=event_id,
+            exchange=ExchangeName.PAPER,
+            threshold=ref_temp + k,
+            delta_from_spot=k,
+            open_time=open_time,
+            close_time=open_time + timedelta(hours=1),
+        )
+        for k in deltas
+    ]
+
+    adapter = PaperExchangeAdapter(fee_model=KalshiFeeModel(), rungs=rungs)
+    sniper = OpeningQuoteSniper(
+        adapter=adapter,
+        config=config,
+        clock=lambda: open_time + timedelta(seconds=1.0),
+    )
+
+    dist = GaussianBenchmarkAdapter(
+        mean=72.2, std=0.85, source_name="log_odds_ensemble"
+    ).to_distribution(
+        event_id=event_id,
+        reference_value=ref_temp,
+        deltas=deltas,
+    )
+    sniper.precache_forecast(event_id=event_id, rungs=rungs, open_time=open_time, distribution=dist)
+
+    books = build_synthetic_opening_books(
+        event_id=event_id,
+        open_time=open_time,
+        reference_value=ref_temp,
+        deltas=deltas,
+        mm_mean=71.2,
+        mm_std=0.95,
+        half_spread=0.02,
+        lot_depth=100,
+    )
+
+    async def _feed_quotes() -> None:
+        for snap in books:
+            await adapter.publish_snapshot(snap)
+        await adapter.close_stream()
+
+    summary, _ = await asyncio.gather(sniper.run_event(event_id), _feed_quotes())
+    print(f"=== Opening-Quote Sniper Demo ({'DRY-RUN' if config.is_dry_run else 'LIVE'}) ===")
+    print(
+        f"Event: {summary.event_id} | Quotes processed: {summary.updates_processed} | "
+        f"Fills: {len(summary.fills)}"
+    )
+    for fill in summary.fills:
+        print(
+            f"  {fill.market_id} | {fill.side.value:8s} | qty={fill.filled_quantity:3d} "
+            f"@ {fill.average_price:.2f} | fee=${fill.fee_usd:.2f} | status={fill.status.value}"
+        )
+
+
+def _format_prob(val: float | None) -> str:
+    return f"{val:6.3f}" if val is not None else "   -  "
+
+
+async def run_live_dry_run(
+    series_or_station: str,
+    explicit_event_id: str,
+    polls: int,
+    poll_interval: float,
+    benchmark_only: bool,
+    config: SniperConfig,
+) -> None:
+    """Run OpeningQuoteSniper in DRY-RUN against live public NOAA + Kalshi orderbook feeds."""
+    if not config.is_dry_run:
+        raise PermissionError("live-dry-run command is restricted to DRY-RUN paper trading mode")
+
+    station = resolve_station(series_or_station)
+    adapter = KalshiAdapter(
+        dry_run=True,
+        fee_model=KalshiFeeModel(),
+        poll_interval_seconds=poll_interval,
+        max_polls=max(1, polls),
+    )
+
+    await adapter.connect()
+    try:
+        event_id = explicit_event_id.strip().upper()
+        if not event_id:
+            open_events = await adapter.fetch_open_events_for_series(station.kalshi_hourly_series)
+            if not open_events:
+                raise RuntimeError(
+                    f"No open Kalshi hourly ladder events found for series "
+                    f"'{station.kalshi_hourly_series}'."
+                )
+            event_id = open_events[0]
+
+        rungs = await adapter.fetch_event_rungs(event_id)
+        if not rungs:
+            raise RuntimeError(f"No open threshold rungs found for Kalshi event '{event_id}'.")
+
+        open_time = rungs[0].open_time or datetime.now(UTC)
+        target_time = rungs[0].close_time or (open_time + timedelta(hours=1))
+
+        # Fetch live public NOAA METAR + HRRR + NBM concurrently
+        weather_feed = PublicNOAAWeatherFeed()
+        feature_snap, nbm_adapter = await weather_feed.fetch_snapshot_and_benchmark(
+            station_id=station.station_id,
+            event_id=event_id,
+            target_time=target_time,
+        )
+
+        builder = DisagreementFeatureBuilder()
+        feat_vec = builder.transform_one(feature_snap)
+        feat_dict = builder.to_feature_dict(feature_snap)
+
+        # Align model delta grid directly to the live Kalshi event's rung thresholds
+        ref_val = float(round(feature_snap.live.actual_value))
+        live_deltas = [round(r.threshold - ref_val, 4) for r in rungs]
+
+        dist_nbm = nbm_adapter.to_distribution(
+            event_id=event_id,
+            reference_value=ref_val,
+            deltas=live_deltas,
+        )
+
+        dist_ladder: ForecastDistribution | None = None
+        dist_nn: ForecastDistribution | None = None
+
+        if benchmark_only:
+            # Pure live NOAA blend: HRRR disagreement-shifted normal + NOAA NBM
+            hrrr_adj_mean = (
+                feature_snap.baseline.target_value_forecast
+                + 0.35 * feat_dict["disagreement_value"]
+            )
+            dist_hrrr = GaussianBenchmarkAdapter(
+                mean=hrrr_adj_mean,
+                std=1.0,
+                source_name="noaa_hrrr_disagreement",
+            ).to_distribution(event_id=event_id, reference_value=ref_val, deltas=live_deltas)
+            ensemble = LogOddsEnsemble(weights={"hrrr": 0.60, "benchmark": 0.40})
+            blended_dist = ensemble.blend_distributions(
+                {"hrrr": dist_hrrr, "benchmark": dist_nbm}
+            )
+            mode_label = "LIVE NOAA (HRRR Disagreement + NBM Log-Odds)"
+        else:
+            # Demo-calibrated Ladder XGB + PyTorch MLP blended with LIVE NOAA NBM
+            synth = SyntheticWeatherGenerator(station_id=station.station_id, seed=42).generate(
+                n_events=220
+            )
+            X_train = builder.transform_batch(synth.snapshots)
+            y_train = synth.realized_deltas
+
+            ladder_model = LadderXGBModel(
+                deltas=live_deltas, xgb_params={"n_estimators": 50, "max_depth": 3}
+            ).fit(X_train, y_train)
+            nn_model = LadderMLPModel(deltas=live_deltas, epochs=25, batch_size=32).fit(
+                X_train, y_train
+            )
+
+            dist_ladder = ladder_model.predict_distribution(
+                feat_vec, event_id=event_id, reference_value=ref_val
+            )
+            dist_nn = nn_model.predict_distribution(
+                feat_vec, event_id=event_id, reference_value=ref_val
+            )
+            ensemble = LogOddsEnsemble(weights=DEFAULT_ENSEMBLE_WEIGHTS)
+            blended_dist = ensemble.blend_distributions(
+                {"ladder": dist_ladder, "nn": dist_nn, "benchmark": dist_nbm}
+            )
+            mode_label = "LIVE NOAA DATA + DEMO-FITTED XGB/MLP + LIVE NBM LOG-ODDS"
+
+        print(f"=== Live Public Market & NOAA Feed Dry-Run ({mode_label}) ===")
+        print(
+            f"Station : {station.station_id} ({station.name}) | Series: {station.kalshi_hourly_series}"
+        )
+        print(
+            f"Event   : {event_id} | Open: {open_time.isoformat()} | Close: {target_time.isoformat()}"
+        )
+        print(
+            f"Live METAR : {feature_snap.live.actual_value:.2f}°F "
+            f"(obs {feature_snap.live.observed_at.strftime('%H:%M UTC')}, "
+            f"lags={feature_snap.live.recent_values[-3:]})"
+        )
+        print(
+            f"NOAA HRRR  : current={feature_snap.baseline.current_value_forecast:.2f}°F | "
+            f"target={feature_snap.baseline.target_value_forecast:.2f}°F | "
+            f"disagreement={feat_dict['disagreement_value']:+.2f}°F "
+            f"(cloud_diff={feat_dict['disagreement_cloud_cover']:+.2f})"
+        )
+        print(f"NOAA NBM   : mean={nbm_adapter.mean:.2f}°F | std={nbm_adapter.std:.2f}°F")
+
+        # Snapshot initial orderbooks before starting the sniper loop for clean ladder display
+        initial_snaps: list[OrderbookSnapshot] = await asyncio.gather(
+            *(adapter.fetch_orderbook(r.market_id, r.event_id, r.threshold) for r in rungs)
+        )
+        edge_calc = EdgeCalculator(fee_model=adapter.fee_model, risk_limits=config.risk_limits)
+
+        print(
+            "\nRung   | Ticker                         |  Bid (Sz)  |  Ask (Sz)  | "
+            "  XGB  |  MLP   |  NBM   | Blend  | Signal"
+        )
+        print("-" * 108)
+        for rung, snap in zip(rungs, initial_snaps, strict=True):
+            p_blend = blended_dist.prob_at_or_above(rung.threshold)
+            p_xgb = dist_ladder.prob_at_or_above(rung.threshold) if dist_ladder else None
+            p_nn = dist_nn.prob_at_or_above(rung.threshold) if dist_nn else None
+            p_nbm = dist_nbm.prob_at_or_above(rung.threshold)
+
+            bid_str = (
+                f"{snap.best_bid:4.2f}({snap.best_bid_size:4d})"
+                if snap.best_bid is not None
+                else "    -     "
+            )
+            ask_str = (
+                f"{snap.best_ask:4.2f}({snap.best_ask_size:4d})"
+                if snap.best_ask is not None
+                else "    -     "
+            )
+            sig = edge_calc.evaluate_rung(snap, p_blend) if p_blend is not None else None
+            sig_str = (
+                f"{sig.side.value.upper()} +{sig.net_edge:.1%} @ {sig.executable_price:.2f}"
+                if sig is not None
+                else "-"
+            )
+            print(
+                f">={rung.threshold:4.0f}° | {rung.market_id:<30s} | {bid_str} | {ask_str} | "
+                f"{_format_prob(p_xgb)} | {_format_prob(p_nn)} | {_format_prob(p_nbm)} | "
+                f"{_format_prob(p_blend)} | {sig_str}"
+            )
+    finally:
+        await adapter.disconnect()
+
+    # Now stream live public Kalshi quotes through the real OpeningQuoteSniper in DRY-RUN mode
+    sniper = OpeningQuoteSniper(adapter=adapter, config=config)
+    sniper.precache_forecast(
+        event_id=event_id,
+        rungs=rungs,
+        open_time=open_time,
+        distribution=blended_dist,
+    )
+    summary = await sniper.run_event(event_id)
+
+    print(
+        f"\n=== Sniper Session Summary (DRY-RUN) ===\n"
+        f"Quotes processed: {summary.updates_processed} | "
+        f"Simulated fills: {len(summary.fills)} | "
+        f"Cross-rung arbs detected: {len(summary.final_cdf.arbitrage_violations)}"
+    )
+    for fill in summary.fills:
+        print(
+            f"  [PAPER] {fill.market_id} | {fill.side.value:8s} | qty={fill.filled_quantity:3d} "
+            f"@ {fill.average_price:.2f} | fee=${fill.fee_usd:.2f}"
+        )
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    args = _build_parser().parse_args()
+
+    mode = TradingMode.DRY_RUN if args.dry_run else TradingMode.LIVE
+    snipe_window = args.snipe_window if args.command == "live-dry-run" else 900.0
+    limits = RiskLimits(
+        max_lots_per_trade=args.max_lots,
+        max_lots_per_rung=args.max_lots,
+        max_lots_per_event=max(args.max_lots * 5, 500),
+        daily_max_loss_usd=args.daily_max_loss,
+        min_net_edge=args.min_net_edge,
+        snipe_window_seconds=snipe_window,
+    )
+    config = SniperConfig(
+        exchange=ExchangeName.KALSHI if args.command == "live-dry-run" else (
+            ExchangeName.PAPER if mode == TradingMode.DRY_RUN else ExchangeName.KALSHI
+        ),
+        mode=mode,
+        confirm_live_trading=(args.confirm_live_trading == LIVE_TRADING_CONFIRMATION_PHRASE),
+        live_confirmation_phrase=args.confirm_live_trading,
+        risk_limits=limits,
+    )
+
+    if mode == TradingMode.LIVE:
+        config.validate_live_authorization(has_credentials=False)
+
+    if args.command == "backtest":
+        run_synthetic_backtest(n_events=args.events, risk_limits=limits)
+    elif args.command == "snipe-demo":
+        asyncio.run(run_snipe_demo(config))
+    else:
+        asyncio.run(
+            run_live_dry_run(
+                series_or_station=args.series,
+                explicit_event_id=args.event_id,
+                polls=args.polls,
+                poll_interval=args.poll_interval,
+                benchmark_only=args.benchmark_only,
+                config=config,
+            )
+        )
+
+
+if __name__ == "__main__":
+    main()

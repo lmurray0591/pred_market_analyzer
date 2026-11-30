@@ -1,0 +1,350 @@
+"""Log-odds (logarithmic opinion pool) ensemble and probabilistic calibration metrics.
+
+Combines independent threshold-ladder distributions in log-probability space:
+
+    log P_blend(x) = w_1 * log P_ladder(x) + w_2 * log P_nn(x) + w_3 * log P_benchmark(x) - log Z
+
+where x indexes the mutually exclusive discrete ladder outcome bins and Z normalizes the
+resulting PMF to sum to 1. Re-accumulating the normalized PMF recovers a strictly monotone
+survival curve P_blend(Delta >= k) across every rung k.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
+
+import numpy as np
+from scipy.optimize import minimize
+from scipy.special import expit, logit, logsumexp
+from scipy.stats import pearsonr, spearmanr
+
+from src.models.base import (
+    bin_representatives,
+    enforce_monotone_survival,
+    pmf_to_survival,
+    survival_to_pmf,
+)
+from src.schemas import CalibrationMetrics, ForecastDistribution
+
+DEFAULT_ENSEMBLE_WEIGHTS: dict[str, float] = {
+    "ladder": 0.375,
+    "nn": 0.500,
+    "benchmark": 0.115,
+}
+
+
+class LogOddsEnsemble:
+    """Logarithmic opinion pool blending discrete threshold-ladder distributions.
+
+    Blends in log-probability space over the (M + 1) mutually exclusive ladder outcome bins,
+    providing a multiplicative "veto" effect when any component assigns very low probability
+    to a tail outcome while strictly preserving normalization and survival monotonicity.
+    """
+
+    def __init__(
+        self,
+        weights: Mapping[str, float] | None = None,
+        eps: float = 1e-6,
+    ) -> None:
+        resolved = dict(DEFAULT_ENSEMBLE_WEIGHTS if weights is None else weights)
+        if not resolved:
+            raise ValueError("Ensemble weights mapping must not be empty")
+        if any(w < 0.0 for w in resolved.values()):
+            raise ValueError("All ensemble weights must be non-negative")
+        if sum(resolved.values()) <= 0.0:
+            raise ValueError("Sum of ensemble weights must be strictly positive")
+        if not (0.0 < eps < 0.1):
+            raise ValueError("eps must be in (0, 0.1)")
+        self.weights: dict[str, float] = {k: float(v) for k, v in resolved.items()}
+        self.eps = float(eps)
+
+    def blend_pmfs(self, component_pmfs: Mapping[str, np.ndarray]) -> np.ndarray:
+        """Blend (M+1)-bin PMF arrays (1D or 2D batch) using log-linear pooling with log-Z scaling."""
+        missing = [name for name in self.weights if name not in component_pmfs]
+        if missing:
+            raise KeyError(f"Missing component distributions for ensemble weights: {missing}")
+
+        weighted_log_p: np.ndarray | None = None
+        for name, weight in self.weights.items():
+            if weight == 0.0:
+                continue
+            pmf = np.asarray(component_pmfs[name], dtype=np.float64)
+            clipped = np.clip(pmf, self.eps, 1.0)
+            clipped = clipped / np.sum(clipped, axis=-1, keepdims=True)
+            term = weight * np.log(clipped)
+            weighted_log_p = term if weighted_log_p is None else weighted_log_p + term
+
+        if weighted_log_p is None:
+            raise ValueError("No active components with positive weight")
+
+        log_z = logsumexp(weighted_log_p, axis=-1, keepdims=True)
+        blended_pmf = np.exp(weighted_log_p - log_z)
+        # Re-normalize once more to eliminate 1e-16 floating-point drift
+        blended_pmf = blended_pmf / np.sum(blended_pmf, axis=-1, keepdims=True)
+        return blended_pmf
+
+    def blend_survival_arrays(
+        self,
+        component_survivals: Mapping[str, np.ndarray],
+        enforce_monotone: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Blend survival arrays P(Delta >= k) of shape (M,) or (N, M).
+
+        Returns:
+            (blended_survival, blended_pmf) where blended_survival is guaranteed non-increasing
+            and blended_pmf sums to 1.0 along the last axis.
+        """
+        component_pmfs = {
+            name: survival_to_pmf(arr, enforce_monotone=enforce_monotone)
+            for name, arr in component_survivals.items()
+        }
+        blended_pmf = self.blend_pmfs(component_pmfs)
+        blended_survival = pmf_to_survival(blended_pmf)
+        return blended_survival, blended_pmf
+
+    def blend_distributions(
+        self,
+        distributions: Mapping[str, ForecastDistribution],
+        source: str = "log_odds_ensemble",
+        generated_at: datetime | None = None,
+    ) -> ForecastDistribution:
+        """Blend validated ForecastDistribution objects sharing an event and delta ladder."""
+        missing = [name for name in self.weights if name not in distributions]
+        if missing:
+            raise KeyError(f"Missing component ForecastDistributions: {missing}")
+
+        first = next(iter(distributions.values()))
+        for name, dist in distributions.items():
+            if dist.event_id != first.event_id:
+                raise ValueError(
+                    f"Event ID mismatch: component '{name}' has '{dist.event_id}', "
+                    f"expected '{first.event_id}'"
+                )
+            if len(dist.deltas) != len(first.deltas) or not np.allclose(
+                dist.deltas, first.deltas, atol=1e-8
+            ):
+                raise ValueError(f"Delta grid mismatch for component '{name}'")
+            if abs(dist.reference_value - first.reference_value) > 1e-6:
+                raise ValueError(
+                    f"Reference value mismatch for component '{name}': "
+                    f"{dist.reference_value} != {first.reference_value}"
+                )
+
+        pmfs = {name: np.asarray(dist.pmf_probs, dtype=np.float64) for name, dist in distributions.items()}
+        blended_pmf = self.blend_pmfs(pmfs)
+        blended_survival = pmf_to_survival(blended_pmf)
+
+        return ForecastDistribution(
+            event_id=first.event_id,
+            source=source,
+            reference_value=first.reference_value,
+            deltas=list(first.deltas),
+            survival_probs=blended_survival.tolist(),
+            pmf_probs=blended_pmf.tolist(),
+            generated_at=generated_at or datetime.now(UTC),
+            metadata={"weights": dict(self.weights), "eps": self.eps},
+        )
+
+    @staticmethod
+    def blend_binary_log_odds(
+        probabilities: Mapping[str, float],
+        weights: Mapping[str, float],
+        eps: float = 1e-6,
+    ) -> float:
+        """Two-outcome specialization of log-odds pooling for a single binary market.
+
+        Equivalent to sigmoid(sum_m w_m * logit(p_m)).
+        """
+        total_logit = 0.0
+        for name, weight in weights.items():
+            if name not in probabilities:
+                raise KeyError(f"Missing probability for '{name}'")
+            p = float(np.clip(probabilities[name], eps, 1.0 - eps))
+            total_logit += float(weight) * float(logit(p))
+        return float(expit(total_logit))
+
+    @classmethod
+    def fit_weights(
+        cls,
+        component_survivals: Mapping[str, np.ndarray],
+        deltas: Sequence[float] | np.ndarray,
+        realized_deltas: np.ndarray,
+        objective: str = "crps",
+        eps: float = 1e-6,
+        max_weight: float = 2.0,
+    ) -> LogOddsEnsemble:
+        """Optimize ensemble weights (w_1, ..., w_K) on out-of-fold validation predictions.
+
+        Note: weights are NOT forced to sum to 1, allowing the log-odds pool to simultaneously
+        perform temperature calibration (matching the Substack's 0.375 + 0.50 + 0.115 = 0.99).
+        """
+        names = list(component_survivals.keys())
+        if not names:
+            raise ValueError("component_survivals must not be empty")
+
+        component_pmfs = {
+            name: survival_to_pmf(arr, enforce_monotone=True)
+            for name, arr in component_survivals.items()
+        }
+        deltas_arr = np.asarray(deltas, dtype=np.float64)
+        y_arr = np.asarray(realized_deltas, dtype=np.float64)
+
+        def _loss(w_vec: np.ndarray) -> float:
+            if np.sum(w_vec) <= 1e-8:
+                return 1e6
+            ens = cls(weights=dict(zip(names, w_vec.tolist(), strict=True)), eps=eps)
+            pmf = ens.blend_pmfs(component_pmfs)
+            if objective == "crps":
+                return crps_discrete(pmf, deltas_arr, y_arr)
+            if objective == "brier":
+                surv = pmf_to_survival(pmf)
+                score, _ = brier_score(surv, deltas_arr, y_arr)
+                return score
+            if objective == "log_loss":
+                return multiclass_log_loss(pmf, deltas_arr, y_arr, eps=eps)
+            raise ValueError(f"Unsupported objective '{objective}'; use 'crps', 'brier', or 'log_loss'")
+
+        init = np.full(len(names), 1.0 / len(names), dtype=np.float64)
+        bounds = [(0.0, max_weight) for _ in names]
+        result = minimize(_loss, init, method="L-BFGS-B", bounds=bounds)
+        best_weights = dict(zip(names, np.maximum(result.x, 0.0).tolist(), strict=True))
+        if sum(best_weights.values()) <= 1e-8:
+            best_weights = {name: 1.0 / len(names) for name in names}
+        return cls(weights=best_weights, eps=eps)
+
+
+def brier_score(
+    survival_probs: np.ndarray,
+    deltas: Sequence[float] | np.ndarray,
+    realized_deltas: np.ndarray,
+) -> tuple[float, dict[float, float]]:
+    """Compute mean and per-rung Brier score across the threshold ladder.
+
+    For each rung k_j, target is I(realized_delta >= k_j):
+        BS(k_j) = mean_i (S_i(k_j) - I(Delta_i >= k_j))^2
+    """
+    s = np.atleast_2d(np.asarray(survival_probs, dtype=np.float64))
+    d = np.asarray(deltas, dtype=np.float64)
+    y = np.asarray(realized_deltas, dtype=np.float64)
+    if s.shape != (len(y), len(d)):
+        raise ValueError(
+            f"Shape mismatch: survival_probs {s.shape} vs expected ({len(y)}, {len(d)})"
+        )
+
+    targets = (y[:, np.newaxis] >= d[np.newaxis, :]).astype(np.float64)
+    sq_err = (s - targets) ** 2
+    per_rung = {float(k): float(err) for k, err in zip(d, np.mean(sq_err, axis=0), strict=True)}
+    return float(np.mean(sq_err)), per_rung
+
+
+def crps_discrete(
+    pmf_probs: np.ndarray,
+    deltas: Sequence[float] | np.ndarray,
+    realized_deltas: np.ndarray,
+) -> float:
+    """Compute exact analytical Continuous Ranked Probability Score (CRPS) for a discrete PMF.
+
+    Uses the strictly proper energy-score representation:
+        CRPS(p, y) = E_p[|X - y|] - 0.5 * E_{p,p}[|X - X'|]
+    which equals int_{-inf}^{inf} (F(x) - I(x >= y))^2 dx for any discrete support and real y.
+    """
+    p = np.atleast_2d(np.asarray(pmf_probs, dtype=np.float64))
+    d = np.asarray(deltas, dtype=np.float64)
+    y = np.asarray(realized_deltas, dtype=np.float64)
+    if p.shape != (len(y), len(d) + 1):
+        raise ValueError(
+            f"Shape mismatch: pmf_probs {p.shape} vs expected ({len(y)}, {len(d) + 1})"
+        )
+
+    # Normalize defensively
+    p = np.clip(p, 0.0, 1.0)
+    p = p / np.sum(p, axis=1, keepdims=True)
+
+    support = bin_representatives(d)  # shape (M + 1,)
+    # Term 1: E[|X - y|] = sum_m p_{i,m} * |support_m - y_i|
+    abs_obs_diff = np.abs(support[np.newaxis, :] - y[:, np.newaxis])
+    term1 = np.sum(p * abs_obs_diff, axis=1)
+
+    # Term 2: 0.5 * E[|X - X'|] = 0.5 * sum_{m,n} p_{i,m} * p_{i,n} * |support_m - support_n|
+    pairwise_dist = np.abs(support[:, np.newaxis] - support[np.newaxis, :])
+    term2 = 0.5 * np.einsum("im,mn,in->i", p, pairwise_dist, p)
+
+    return float(np.mean(term1 - term2))
+
+
+def multiclass_log_loss(
+    pmf_probs: np.ndarray,
+    deltas: Sequence[float] | np.ndarray,
+    realized_deltas: np.ndarray,
+    eps: float = 1e-6,
+) -> float:
+    """Compute mean negative log-likelihood across the (M + 1) discrete ladder outcome bins."""
+    p = np.atleast_2d(np.asarray(pmf_probs, dtype=np.float64))
+    d = np.asarray(deltas, dtype=np.float64)
+    y = np.asarray(realized_deltas, dtype=np.float64)
+    if p.shape != (len(y), len(d) + 1):
+        raise ValueError(
+            f"Shape mismatch: pmf_probs {p.shape} vs expected ({len(y)}, {len(d) + 1})"
+        )
+
+    # Map each realized delta y_i to its bin index:
+    # bin 0: y < d[0], bin j: d[j-1] <= y < d[j], bin M: y >= d[-1]
+    bin_indices = np.searchsorted(d, y, side="right")
+    probs_true = np.clip(p[np.arange(len(y)), bin_indices], eps, 1.0)
+    return float(-np.mean(np.log(probs_true)))
+
+
+def edge_realized_correlation(
+    perceived_edges: np.ndarray | Sequence[float],
+    realized_returns: np.ndarray | Sequence[float],
+) -> tuple[float | None, float | None]:
+    """Compute Pearson and Spearman correlation between perceived edge and realized outcome return."""
+    x = np.asarray(perceived_edges, dtype=np.float64)
+    y = np.asarray(realized_returns, dtype=np.float64)
+    if len(x) < 3 or len(x) != len(y):
+        return None, None
+    if np.std(x) < 1e-12 or np.std(y) < 1e-12:
+        return None, None
+    p_res = pearsonr(x, y)
+    s_res = spearmanr(x, y)
+    p_val = float(p_res.statistic) if np.isfinite(p_res.statistic) else None
+    s_val = float(s_res.statistic) if np.isfinite(s_res.statistic) else None
+    return p_val, s_val
+
+
+def evaluate_calibration(
+    survival_probs: np.ndarray,
+    deltas: Sequence[float] | np.ndarray,
+    realized_deltas: np.ndarray,
+    market_survival_probs: np.ndarray | None = None,
+) -> CalibrationMetrics:
+    """Evaluate Brier Score, CRPS, log-loss, and optional edge-vs-realized correlation."""
+    s = enforce_monotone_survival(np.atleast_2d(np.asarray(survival_probs, dtype=np.float64)))
+    pmf = survival_to_pmf(s, enforce_monotone=False)
+    d = np.asarray(deltas, dtype=np.float64)
+    y = np.asarray(realized_deltas, dtype=np.float64)
+
+    mean_bs, per_rung_bs = brier_score(s, d, y)
+    crps_val = crps_discrete(pmf, d, y)
+    nll = multiclass_log_loss(pmf, d, y)
+
+    pearson_corr: float | None = None
+    spearman_corr: float | None = None
+    if market_survival_probs is not None:
+        mkt = np.atleast_2d(np.asarray(market_survival_probs, dtype=np.float64))
+        if mkt.shape == s.shape:
+            targets = (y[:, np.newaxis] >= d[np.newaxis, :]).astype(np.float64)
+            perceived = (s - mkt).ravel()
+            realized = (targets - mkt).ravel()
+            pearson_corr, spearman_corr = edge_realized_correlation(perceived, realized)
+
+    return CalibrationMetrics(
+        n_samples=len(y),
+        brier_score=mean_bs,
+        per_rung_brier=per_rung_bs,
+        crps=crps_val,
+        log_loss=nll,
+        edge_realized_corr_pearson=pearson_corr,
+        edge_realized_corr_spearman=spearman_corr,
+    )
