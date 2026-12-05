@@ -86,6 +86,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Minimum required net edge after taker fees (default: 0.10 = 10%%).",
     )
     parser.add_argument(
+        "--min-price",
+        type=float,
+        default=None,
+        help="Minimum executable YES price (defaults to 0.10 for live-snipe, 0.02 otherwise).",
+    )
+    parser.add_argument(
+        "--max-price",
+        type=float,
+        default=None,
+        help="Maximum executable YES price (defaults to 0.90 for live-snipe, 0.98 otherwise).",
+    )
+    parser.add_argument(
         "--max-lots",
         type=int,
         default=100,
@@ -687,6 +699,12 @@ def main() -> None:
     is_kalshi_live_cmd = args.command in {"live-dry-run", "live-snipe"}
     snipe_window = args.snipe_window if is_kalshi_live_cmd else 900.0
     max_event_lots = max(args.max_lots * 5, 500) if args.max_lots >= 100 else max(args.max_lots * 2, args.max_lots)
+    min_exec_price = (
+        args.min_price if args.min_price is not None else (0.10 if args.command == "live-snipe" else 0.02)
+    )
+    max_exec_price = (
+        args.max_price if args.max_price is not None else (0.90 if args.command == "live-snipe" else 0.98)
+    )
     limits = RiskLimits(
         max_lots_per_trade=args.max_lots,
         max_lots_per_rung=args.max_lots,
@@ -694,6 +712,8 @@ def main() -> None:
         max_notional_per_event_usd=args.max_notional_per_event,
         daily_max_loss_usd=args.daily_max_loss,
         min_net_edge=args.min_net_edge,
+        min_executable_price=min_exec_price,
+        max_executable_price=max_exec_price,
         snipe_window_seconds=snipe_window,
     )
     config = SniperConfig(

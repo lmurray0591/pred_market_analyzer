@@ -210,6 +210,8 @@ async def cmd_record(
     max_lots: int,
     benchmark_only: bool,
     history_days: int = 60,
+    min_price: float = 0.10,
+    max_price: float = 0.90,
     allow_duplicates: bool = False,
 ) -> None:
     """Record live NOAA + Kalshi orderbook snapshots and paper signals to JSONL."""
@@ -218,6 +220,8 @@ async def cmd_record(
         max_lots_per_rung=max_lots,
         max_lots_per_event=max(max_lots * 5, 500),
         min_net_edge=min_net_edge,
+        min_executable_price=min_price,
+        max_executable_price=max_price,
     )
     seen_events: set[tuple[str, str]] | None = None
     if not allow_duplicates and output_path.exists():
@@ -428,6 +432,8 @@ async def cmd_loop(
     max_lots: int,
     benchmark_only: bool,
     history_days: int,
+    min_price: float,
+    max_price: float,
     align_minute: int,
     base_url: str,
     max_cycles: int | None,
@@ -449,6 +455,8 @@ async def cmd_loop(
                 max_lots=max_lots,
                 benchmark_only=benchmark_only,
                 history_days=history_days,
+                min_price=min_price,
+                max_price=max_price,
             )
         except Exception as exc:
             print(f"[ERROR] record failed: {exc}", flush=True)
@@ -478,8 +486,16 @@ def _add_record_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--series",
         nargs="+",
-        default=["KXTEMPLAXHS", "KXTEMPNYCHS"],
-        help="Kalshi series or ICAO stations (default: KXTEMPLAXHS KXTEMPNYCHS).",
+        default=[
+            "KXTEMPLAXHS",
+            "KXTEMPNYCHS",
+            "KXTEMPCHIHS",
+            "KXTEMPMIAH",
+            "KXTEMPAUSH",
+            "KXTEMPDCH",
+            "KXTEMPBOSH",
+        ],
+        help="Kalshi series or ICAO stations (default: all 7 US hourly temperature series).",
     )
     parser.add_argument(
         "--output",
@@ -490,8 +506,20 @@ def _add_record_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--min-net-edge",
         type=float,
+        default=0.12,
+        help="Minimum net edge after fees to emit a paper signal (default: 0.12).",
+    )
+    parser.add_argument(
+        "--min-price",
+        type=float,
         default=0.10,
-        help="Minimum net edge after fees to emit a paper signal (default: 0.10).",
+        help="Minimum executable YES price to trade (filters noisy tails, default: 0.10).",
+    )
+    parser.add_argument(
+        "--max-price",
+        type=float,
+        default=0.90,
+        help="Maximum executable YES price to trade (filters noisy tails, default: 0.90).",
     )
     parser.add_argument(
         "--max-lots",
@@ -580,6 +608,8 @@ def main() -> None:
                 max_lots=args.max_lots,
                 benchmark_only=args.benchmark_only,
                 history_days=args.history_days,
+                min_price=args.min_price,
+                max_price=args.max_price,
             )
         )
     elif args.subcommand == "score":
@@ -594,6 +624,8 @@ def main() -> None:
                 max_lots=args.max_lots,
                 benchmark_only=args.benchmark_only,
                 history_days=args.history_days,
+                min_price=args.min_price,
+                max_price=args.max_price,
                 align_minute=args.align_minute,
                 base_url=args.base_url,
                 max_cycles=args.max_cycles,
