@@ -27,16 +27,15 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.data.features import DisagreementFeatureBuilder  # noqa: E402
-from src.data.feeds import SyntheticWeatherGenerator  # noqa: E402
-from src.data.live_feeds import PublicNOAAWeatherFeed, resolve_station  # noqa: E402
+from src.data.live_feeds import (  # noqa: E402
+    PublicNOAAWeatherFeed,
+    fetch_historical_training_samples,
+    resolve_station,
+)
 from src.execution.adapter import KalshiAdapter  # noqa: E402
 from src.execution.edge import EdgeCalculator, KalshiFeeModel  # noqa: E402
-from src.models.benchmark_feed import GaussianBenchmarkAdapter  # noqa: E402
-from src.models.ensemble import (  # noqa: E402
-    DEFAULT_ENSEMBLE_WEIGHTS,
-    LogOddsEnsemble,
-    edge_realized_correlation,
-)
+from src.models.benchmark_feed import GaussianBenchmarkAdapter, NBMStationBulletinParser  # noqa: E402
+from src.models.ensemble import LogOddsEnsemble, edge_realized_correlation  # noqa: E402
 from src.models.ladder_xgb import LadderXGBModel  # noqa: E402
 from src.models.nn_model import LadderMLPModel  # noqa: E402
 from src.schemas import OrderSide, RiskLimits  # noqa: E402
@@ -50,7 +49,9 @@ async def record_series_snapshot(
     weather_feed: PublicNOAAWeatherFeed,
     limits: RiskLimits,
     benchmark_only: bool,
-) -> dict[str, Any]:
+    history_days: int = 60,
+    seen_events: set[tuple[str, str]] | None = None,
+) -> dict[str, Any] | None:
     """Fetch live NOAA + Kalshi orderbooks for one series and return a JSON-serializable record."""
     station = resolve_station(series_or_station)
     open_events = await adapter.fetch_open_events_for_series(station.kalshi_hourly_series)
@@ -59,6 +60,8 @@ async def record_series_snapshot(
             f"No open Kalshi events found for series '{station.kalshi_hourly_series}'."
         )
     event_id = open_events[0]
+    if seen_events is not None and (station.kalshi_hourly_series, event_id) in seen_events:
+        return None
 
     rungs = await adapter.fetch_event_rungs(event_id)
     if not rungs:
@@ -98,16 +101,41 @@ async def record_series_snapshot(
         ensemble = LogOddsEnsemble(weights={"hrrr": 0.60, "benchmark": 0.40})
         blended_dist = ensemble.blend_distributions({"hrrr": dist_hrrr, "benchmark": dist_nbm})
     else:
-        synth = SyntheticWeatherGenerator(station_id=station.station_id, seed=42).generate(
-            n_events=220
+        hist_snaps, hist_deltas, hist_nbm_means = await fetch_historical_training_samples(
+            station_id=station.station_id,
+            days=history_days,
         )
-        X_train = builder.transform_batch(synth.snapshots)
-        y_train = synth.realized_deltas
+        if len(hist_snaps) < 80:
+            raise RuntimeError(
+                f"Insufficient historical NOAA/METAR samples ({len(hist_snaps)}) "
+                f"for {station.station_id}."
+            )
+        X_hist = builder.transform_batch(hist_snaps)
+        y_hist = np.asarray(hist_deltas, dtype=np.float64)
+        refs_hist = np.array([s.live.actual_value for s in hist_snaps], dtype=np.float64)
+        nbm_hist = np.asarray(hist_nbm_means, dtype=np.float64)
+
+        split = int(0.80 * len(hist_snaps))
         ladder_model = LadderXGBModel(
-            deltas=live_deltas, xgb_params={"n_estimators": 50, "max_depth": 3}
-        ).fit(X_train, y_train)
-        nn_model = LadderMLPModel(deltas=live_deltas, epochs=25, batch_size=32).fit(
-            X_train, y_train
+            deltas=live_deltas, xgb_params={"n_estimators": 80, "max_depth": 3}
+        ).fit(X_hist[:split], y_hist[:split])
+        nn_model = LadderMLPModel(deltas=live_deltas, epochs=45, batch_size=32).fit(
+            X_hist[:split], y_hist[:split]
+        )
+
+        val_surv_l = ladder_model.predict_survival(X_hist[split:])
+        val_surv_n = nn_model.predict_survival(X_hist[split:])
+        val_surv_b = NBMStationBulletinParser.batch_survival_from_normal(
+            means=nbm_hist[split:],
+            stds=np.full(len(hist_snaps) - split, 1.5, dtype=np.float64),
+            reference_values=refs_hist[split:],
+            deltas=live_deltas,
+        )
+        ensemble = LogOddsEnsemble.fit_weights(
+            {"ladder": val_surv_l, "nn": val_surv_n, "benchmark": val_surv_b},
+            deltas=live_deltas,
+            realized_deltas=y_hist[split:],
+            objective="crps",
         )
         dist_ladder = ladder_model.predict_distribution(
             feat_vec, event_id=event_id, reference_value=ref_val
@@ -115,7 +143,6 @@ async def record_series_snapshot(
         dist_nn = nn_model.predict_distribution(
             feat_vec, event_id=event_id, reference_value=ref_val
         )
-        ensemble = LogOddsEnsemble(weights=DEFAULT_ENSEMBLE_WEIGHTS)
         blended_dist = ensemble.blend_distributions(
             {"ladder": dist_ladder, "nn": dist_nn, "benchmark": dist_nbm}
         )
@@ -182,6 +209,8 @@ async def cmd_record(
     min_net_edge: float,
     max_lots: int,
     benchmark_only: bool,
+    history_days: int = 60,
+    allow_duplicates: bool = False,
 ) -> None:
     """Record live NOAA + Kalshi orderbook snapshots and paper signals to JSONL."""
     limits = RiskLimits(
@@ -190,6 +219,18 @@ async def cmd_record(
         max_lots_per_event=max(max_lots * 5, 500),
         min_net_edge=min_net_edge,
     )
+    seen_events: set[tuple[str, str]] | None = None
+    if not allow_duplicates and output_path.exists():
+        seen_events = set()
+        with output_path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                row = json.loads(stripped)
+                if row.get("series") and row.get("event_id"):
+                    seen_events.add((str(row["series"]), str(row["event_id"])))
+
     adapter = KalshiAdapter(dry_run=True, fee_model=KalshiFeeModel())
     weather_feed = PublicNOAAWeatherFeed()
 
@@ -206,12 +247,20 @@ async def cmd_record(
                         weather_feed=weather_feed,
                         limits=limits,
                         benchmark_only=benchmark_only,
+                        history_days=history_days,
+                        seen_events=seen_events,
                     )
                 except Exception as exc:
                     print(f"[WARN] Failed recording {series}: {exc}")
                     continue
 
+                if rec is None:
+                    print(f"[SKIP] {series}: current open event already recorded.")
+                    continue
+
                 fh.write(json.dumps(rec) + "\n")
+                if seen_events is not None:
+                    seen_events.add((rec["series"], rec["event_id"]))
                 records_written += 1
                 n_signals = sum(1 for r in rec["rungs"] if r["signal"] is not None)
                 print(
@@ -378,6 +427,7 @@ async def cmd_loop(
     min_net_edge: float,
     max_lots: int,
     benchmark_only: bool,
+    history_days: int,
     align_minute: int,
     base_url: str,
     max_cycles: int | None,
@@ -398,6 +448,7 @@ async def cmd_loop(
                 min_net_edge=min_net_edge,
                 max_lots=max_lots,
                 benchmark_only=benchmark_only,
+                history_days=history_days,
             )
         except Exception as exc:
             print(f"[ERROR] record failed: {exc}", flush=True)
@@ -449,10 +500,16 @@ def _add_record_args(parser: argparse.ArgumentParser) -> None:
         help="Max paper contracts per signal (default: 100).",
     )
     parser.add_argument(
+        "--history-days",
+        type=int,
+        default=60,
+        help="Days of historical NOAA/METAR data for model fitting (default: 60).",
+    )
+    parser.add_argument(
         "--benchmark-only",
         action="store_true",
         default=False,
-        help="Forecast purely from live NOAA HRRR + NBM without demo-fitted XGB/MLP.",
+        help="Forecast purely from live NOAA HRRR + NBM without historical XGB/MLP.",
     )
 
 
@@ -522,6 +579,7 @@ def main() -> None:
                 min_net_edge=args.min_net_edge,
                 max_lots=args.max_lots,
                 benchmark_only=args.benchmark_only,
+                history_days=args.history_days,
             )
         )
     elif args.subcommand == "score":
@@ -535,6 +593,7 @@ def main() -> None:
                 min_net_edge=args.min_net_edge,
                 max_lots=args.max_lots,
                 benchmark_only=args.benchmark_only,
+                history_days=args.history_days,
                 align_minute=args.align_minute,
                 base_url=args.base_url,
                 max_cycles=args.max_cycles,
