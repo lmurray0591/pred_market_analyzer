@@ -16,8 +16,12 @@ from src.backtest.engine import (
 )
 from src.data.features import DisagreementFeatureBuilder
 from src.data.feeds import SyntheticWeatherGenerator
-from src.data.live_feeds import PublicNOAAWeatherFeed, resolve_station
-from src.execution.adapter import KalshiAdapter, PaperExchangeAdapter
+from src.data.live_feeds import (
+    PublicNOAAWeatherFeed,
+    fetch_historical_training_samples,
+    resolve_station,
+)
+from src.execution.adapter import KalshiAdapter, KalshiCredentials, PaperExchangeAdapter
 from src.execution.edge import EdgeCalculator, KalshiFeeModel
 from src.execution.sniper import OpeningQuoteSniper
 from src.models.base import DEFAULT_DELTAS
@@ -49,7 +53,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "command",
-        choices=["backtest", "snipe-demo", "live-dry-run"],
+        choices=["backtest", "snipe-demo", "live-dry-run", "live-snipe"],
         default="backtest",
         nargs="?",
         help="Execution workflow to run (default: backtest).",
@@ -88,6 +92,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Maximum contracts per trade/rung (default: 100).",
     )
     parser.add_argument(
+        "--max-notional-per-event",
+        type=float,
+        default=500.0,
+        help="Maximum USD notional risked per event (default: 500.0).",
+    )
+    parser.add_argument(
         "--daily-max-loss",
         type=float,
         default=500.0,
@@ -98,6 +108,12 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=360,
         help="Number of synthetic hourly events for demo backtest (default: 360).",
+    )
+    parser.add_argument(
+        "--history-days",
+        type=int,
+        default=60,
+        help="Days of historical NOAA/METAR data to fit models for live-snipe (default: 60).",
     )
     parser.add_argument(
         "--series",
@@ -506,6 +522,160 @@ async def run_live_dry_run(
         )
 
 
+async def run_live_snipe(
+    series_or_station: str,
+    explicit_event_id: str,
+    polls: int,
+    poll_interval: float,
+    benchmark_only: bool,
+    history_days: int,
+    credentials: KalshiCredentials,
+    config: SniperConfig,
+) -> None:
+    """Run OpeningQuoteSniper against Kalshi (DRY-RUN by default, or LIVE with RSA signing)."""
+    config.validate_live_authorization(has_credentials=credentials.is_configured)
+    station = resolve_station(series_or_station)
+    adapter = KalshiAdapter(
+        credentials=credentials,
+        dry_run=config.is_dry_run,
+        fee_model=KalshiFeeModel(),
+        poll_interval_seconds=poll_interval,
+        max_polls=max(1, polls),
+    )
+
+    await adapter.connect()
+    try:
+        if not config.is_dry_run:
+            balance_usd = await adapter.fetch_balance()
+            print(f"Kalshi Account Cash Balance: ${balance_usd:,.2f}")
+
+        event_id = explicit_event_id.strip().upper()
+        if not event_id:
+            open_events = await adapter.fetch_open_events_for_series(station.kalshi_hourly_series)
+            if not open_events:
+                raise RuntimeError(
+                    f"No open Kalshi hourly ladder events found for series "
+                    f"'{station.kalshi_hourly_series}'."
+                )
+            event_id = open_events[0]
+
+        rungs = await adapter.fetch_event_rungs(event_id)
+        if not rungs:
+            raise RuntimeError(f"No open threshold rungs found for Kalshi event '{event_id}'.")
+
+        open_time = rungs[0].open_time or datetime.now(UTC)
+        target_time = rungs[0].close_time or (open_time + timedelta(hours=1))
+
+        weather_feed = PublicNOAAWeatherFeed()
+        feature_snap, nbm_adapter = await weather_feed.fetch_snapshot_and_benchmark(
+            station_id=station.station_id,
+            event_id=event_id,
+            target_time=target_time,
+        )
+
+        builder = DisagreementFeatureBuilder()
+        feat_vec = builder.transform_one(feature_snap)
+        feat_dict = builder.to_feature_dict(feature_snap)
+
+        ref_val = float(round(feature_snap.live.actual_value))
+        live_deltas = [round(r.threshold - ref_val, 4) for r in rungs]
+
+        dist_nbm = nbm_adapter.to_distribution(
+            event_id=event_id,
+            reference_value=ref_val,
+            deltas=live_deltas,
+        )
+
+        if benchmark_only:
+            hrrr_adj_mean = (
+                feature_snap.baseline.target_value_forecast
+                + 0.35 * feat_dict["disagreement_value"]
+            )
+            dist_hrrr = GaussianBenchmarkAdapter(
+                mean=hrrr_adj_mean,
+                std=1.0,
+                source_name="noaa_hrrr_disagreement",
+            ).to_distribution(event_id=event_id, reference_value=ref_val, deltas=live_deltas)
+            ensemble = LogOddsEnsemble(weights={"hrrr": 0.60, "benchmark": 0.40})
+            blended_dist = ensemble.blend_distributions(
+                {"hrrr": dist_hrrr, "benchmark": dist_nbm}
+            )
+            mode_label = "LIVE NOAA (HRRR + NBM)"
+        else:
+            hist_snaps, hist_deltas, hist_nbm_means = await fetch_historical_training_samples(
+                station_id=station.station_id,
+                days=history_days,
+            )
+            if len(hist_snaps) < 80:
+                raise RuntimeError(
+                    f"Insufficient historical NOAA/METAR samples ({len(hist_snaps)}) for {station.station_id}"
+                )
+            X_hist = builder.transform_batch(hist_snaps)
+            y_hist = np.asarray(hist_deltas, dtype=np.float64)
+            refs_hist = np.array([s.live.actual_value for s in hist_snaps], dtype=np.float64)
+            nbm_hist = np.asarray(hist_nbm_means, dtype=np.float64)
+
+            split = int(0.80 * len(hist_snaps))
+            ladder_model = LadderXGBModel(
+                deltas=live_deltas, xgb_params={"n_estimators": 80, "max_depth": 3}
+            ).fit(X_hist[:split], y_hist[:split])
+            nn_model = LadderMLPModel(deltas=live_deltas, epochs=45, batch_size=32).fit(
+                X_hist[:split], y_hist[:split]
+            )
+
+            val_surv_l = ladder_model.predict_survival(X_hist[split:])
+            val_surv_n = nn_model.predict_survival(X_hist[split:])
+            val_surv_b = NBMStationBulletinParser.batch_survival_from_normal(
+                means=nbm_hist[split:],
+                stds=np.full(len(hist_snaps) - split, 1.5, dtype=np.float64),
+                reference_values=refs_hist[split:],
+                deltas=live_deltas,
+            )
+            ensemble = LogOddsEnsemble.fit_weights(
+                {"ladder": val_surv_l, "nn": val_surv_n, "benchmark": val_surv_b},
+                deltas=live_deltas,
+                realized_deltas=y_hist[split:],
+                objective="crps",
+            )
+            dist_ladder = ladder_model.predict_distribution(
+                feat_vec, event_id=event_id, reference_value=ref_val
+            )
+            dist_nn = nn_model.predict_distribution(
+                feat_vec, event_id=event_id, reference_value=ref_val
+            )
+            blended_dist = ensemble.blend_distributions(
+                {"ladder": dist_ladder, "nn": dist_nn, "benchmark": dist_nbm}
+            )
+            mode_label = f"{history_days}D HISTORICAL NOAA/METAR XGB+MLP+NBM"
+
+        mode_tag = "DRY-RUN" if config.is_dry_run else "LIVE REAL MONEY"
+        print(f"=== Kalshi Sniper ({mode_tag} | {mode_label}) ===")
+        print(f"Event: {event_id} | Station: {station.station_id} | Base URL: {credentials.base_url}")
+
+        sniper = OpeningQuoteSniper(adapter=adapter, config=config)
+        sniper.precache_forecast(
+            event_id=event_id,
+            rungs=rungs,
+            open_time=open_time,
+            distribution=blended_dist,
+        )
+        summary = await sniper.run_event(event_id)
+
+        print(
+            f"Quotes processed: {summary.updates_processed} | "
+            f"Fills: {len(summary.fills)} | "
+            f"Kill switch: {summary.kill_switch_triggered}"
+        )
+        for fill in summary.fills:
+            tag = "PAPER" if fill.is_dry_run else "LIVE"
+            print(
+                f"  [{tag}] {fill.market_id} | {fill.side.value:8s} | qty={fill.filled_quantity:3d} "
+                f"@ {fill.average_price:.2f} | fee=${fill.fee_usd:.2f} | status={fill.status.value}"
+            )
+    finally:
+        await adapter.disconnect()
+
+
 def main() -> None:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
@@ -514,17 +684,20 @@ def main() -> None:
     args = _build_parser().parse_args()
 
     mode = TradingMode.DRY_RUN if args.dry_run else TradingMode.LIVE
-    snipe_window = args.snipe_window if args.command == "live-dry-run" else 900.0
+    is_kalshi_live_cmd = args.command in {"live-dry-run", "live-snipe"}
+    snipe_window = args.snipe_window if is_kalshi_live_cmd else 900.0
+    max_event_lots = max(args.max_lots * 5, 500) if args.max_lots >= 100 else max(args.max_lots * 2, args.max_lots)
     limits = RiskLimits(
         max_lots_per_trade=args.max_lots,
         max_lots_per_rung=args.max_lots,
-        max_lots_per_event=max(args.max_lots * 5, 500),
+        max_lots_per_event=max_event_lots,
+        max_notional_per_event_usd=args.max_notional_per_event,
         daily_max_loss_usd=args.daily_max_loss,
         min_net_edge=args.min_net_edge,
         snipe_window_seconds=snipe_window,
     )
     config = SniperConfig(
-        exchange=ExchangeName.KALSHI if args.command == "live-dry-run" else (
+        exchange=ExchangeName.KALSHI if is_kalshi_live_cmd else (
             ExchangeName.PAPER if mode == TradingMode.DRY_RUN else ExchangeName.KALSHI
         ),
         mode=mode,
@@ -533,14 +706,15 @@ def main() -> None:
         risk_limits=limits,
     )
 
+    creds = KalshiCredentials.from_env() if args.command == "live-snipe" else KalshiCredentials()
     if mode == TradingMode.LIVE:
-        config.validate_live_authorization(has_credentials=False)
+        config.validate_live_authorization(has_credentials=creds.is_configured)
 
     if args.command == "backtest":
         run_synthetic_backtest(n_events=args.events, risk_limits=limits)
     elif args.command == "snipe-demo":
         asyncio.run(run_snipe_demo(config))
-    else:
+    elif args.command == "live-dry-run":
         asyncio.run(
             run_live_dry_run(
                 series_or_station=args.series,
@@ -548,6 +722,19 @@ def main() -> None:
                 polls=args.polls,
                 poll_interval=args.poll_interval,
                 benchmark_only=args.benchmark_only,
+                config=config,
+            )
+        )
+    else:
+        asyncio.run(
+            run_live_snipe(
+                series_or_station=args.series,
+                explicit_event_id=args.event_id,
+                polls=args.polls,
+                poll_interval=args.poll_interval,
+                benchmark_only=args.benchmark_only,
+                history_days=args.history_days,
+                credentials=creds,
                 config=config,
             )
         )

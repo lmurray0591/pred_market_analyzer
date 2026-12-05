@@ -13,8 +13,11 @@ Integrates three official/public weather feeds:
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
 import logging
-from datetime import UTC, datetime
+import math
+from datetime import UTC, datetime, timedelta
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
@@ -521,3 +524,197 @@ class PublicNOAAWeatherFeed(DataFeed):
             target_time=target_time,
         )
         return snapshot
+
+
+IEM_ASOS_URL = "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py"
+_ASOS_SKY_MAP: dict[str, float] = {
+    "CLR": 0.0,
+    "SKC": 0.0,
+    "FEW": 0.25,
+    "SCT": 0.50,
+    "BKN": 0.75,
+    "OVC": 1.0,
+    "VV": 1.0,
+}
+
+
+def _parse_asos_float(val: str | None) -> float | None:
+    if val is None:
+        return None
+    cleaned = val.strip()
+    if not cleaned or cleaned in {"M", "T", "null", "None"}:
+        return None
+    try:
+        parsed = float(cleaned)
+        return parsed if math.isfinite(parsed) else None
+    except ValueError:
+        return None
+
+
+async def fetch_historical_training_samples(
+    station_id: str,
+    days: int = 60,
+) -> tuple[list[FeatureSnapshot], list[float], list[float]]:
+    """Fetch aligned historical IEM ASOS METAR + Open-Meteo HRRR/NBM samples for live training.
+
+    Returns:
+        (snapshots, realized_deltas, nbm_target_means) ordered chronologically.
+    """
+    station = resolve_station(station_id)
+    asos_id = station.station_id[1:] if len(station.station_id) == 4 and station.station_id.startswith("K") else station.station_id
+    end_dt = datetime.now(UTC)
+    start_dt = end_dt - timedelta(days=days + 1)
+
+    asos_params: tuple[tuple[str, str], ...] = (
+        ("station", asos_id),
+        ("data", "tmpf"),
+        ("data", "dwpf"),
+        ("data", "sknt"),
+        ("data", "skyc1"),
+        ("year1", str(start_dt.year)),
+        ("month1", str(start_dt.month)),
+        ("day1", str(start_dt.day)),
+        ("year2", str(end_dt.year)),
+        ("month2", str(end_dt.month)),
+        ("day2", str(end_dt.day)),
+        ("tz", "UTC"),
+        ("format", "onlycomma"),
+        ("latlon", "no"),
+        ("elev", "no"),
+        ("missing", "M"),
+        ("trace", "T"),
+        ("direct", "no"),
+        ("report_type", "3"),
+    )
+    om_params = {
+        "latitude": f"{station.latitude:.4f}",
+        "longitude": f"{station.longitude:.4f}",
+        "hourly": "temperature_2m,cloud_cover,dew_point_2m,wind_speed_10m,shortwave_radiation",
+        "models": "ncep_hrrr_conus,ncep_nbm_conus",
+        "temperature_unit": "fahrenheit",
+        "wind_speed_unit": "kn",
+        "timezone": "GMT",
+        "past_days": str(days),
+        "forecast_days": "1",
+    }
+
+    async with httpx.AsyncClient(timeout=30.0, headers=DEFAULT_HTTP_HEADERS) as client:
+        asos_resp, om_resp = await asyncio.gather(
+            client.get(IEM_ASOS_URL, params=asos_params),
+            client.get(OPEN_METEO_URL, params=om_params),
+        )
+    asos_resp.raise_for_status()
+    om_resp.raise_for_status()
+
+    obs_by_hr: dict[datetime, tuple[float, dict[str, float]]] = {}
+    for row in csv.DictReader(io.StringIO(asos_resp.text)):
+        valid_raw = row.get("valid")
+        tmpf = _parse_asos_float(row.get("tmpf"))
+        if not valid_raw or tmpf is None:
+            continue
+        dt = datetime.strptime(valid_raw.strip(), "%Y-%m-%d %H:%M").replace(tzinfo=UTC)
+        bucket_hr = (dt + timedelta(minutes=30)).replace(minute=0, second=0, microsecond=0)
+        dist_sec = abs((bucket_hr - dt).total_seconds())
+        dwpf = _parse_asos_float(row.get("dwpf"))
+        sknt = _parse_asos_float(row.get("sknt"))
+        sky = (row.get("skyc1") or "").strip().upper()
+        payload = {
+            "tmpf": tmpf,
+            "dwpf": dwpf if dwpf is not None else tmpf - 10.0,
+            "sknt": sknt if sknt is not None else 0.0,
+            "cloud_cover": _ASOS_SKY_MAP.get(sky, 0.0),
+        }
+        prev = obs_by_hr.get(bucket_hr)
+        if prev is None or dist_sec < prev[0]:
+            obs_by_hr[bucket_hr] = (dist_sec, payload)
+
+    hourly = om_resp.json().get("hourly", {})
+    raw_times = hourly.get("time", [])
+    hrrr_t = hourly.get("temperature_2m_ncep_hrrr_conus", [])
+    nbm_t = hourly.get("temperature_2m_ncep_nbm_conus", [])
+    hrrr_cc = hourly.get("cloud_cover_ncep_hrrr_conus", [])
+    hrrr_dp = hourly.get("dew_point_2m_ncep_hrrr_conus", [])
+    hrrr_ws = hourly.get("wind_speed_10m_ncep_hrrr_conus", [])
+    hrrr_sw = hourly.get("shortwave_radiation_ncep_hrrr_conus", [])
+
+    om_by_hr: dict[datetime, dict[str, float]] = {}
+    for idx, t_raw in enumerate(raw_times):
+        t_val = hrrr_t[idx] if idx < len(hrrr_t) else None
+        nbm_val = nbm_t[idx] if idx < len(nbm_t) else None
+        if t_val is None or nbm_val is None:
+            continue
+        dt = _parse_iso_utc(str(t_raw))
+        cc_raw = hrrr_cc[idx] if idx < len(hrrr_cc) and hrrr_cc[idx] is not None else 0.0
+        dp_raw = hrrr_dp[idx] if idx < len(hrrr_dp) and hrrr_dp[idx] is not None else float(t_val) - 10.0
+        ws_raw = hrrr_ws[idx] if idx < len(hrrr_ws) and hrrr_ws[idx] is not None else 0.0
+        sw_raw = hrrr_sw[idx] if idx < len(hrrr_sw) and hrrr_sw[idx] is not None else 0.0
+        cc_frac = float(cc_raw) * 0.01
+        solar = (
+            min(1.0, max(0.0, float(sw_raw) / 900.0))
+            if float(sw_raw) > 0
+            else max(0.0, 1.0 - cc_frac)
+        )
+        om_by_hr[dt] = {
+            "hrrr_temp": float(t_val),
+            "nbm_temp": float(nbm_val),
+            "cloud_cover": cc_frac,
+            "dewpoint": float(dp_raw),
+            "wind_speed": float(ws_raw),
+            "solar_flux": solar,
+        }
+
+    snapshots: list[FeatureSnapshot] = []
+    realized_deltas: list[float] = []
+    nbm_means: list[float] = []
+    obs_clean = {hr: data for hr, (_, data) in obs_by_hr.items()}
+
+    for target_hr in sorted(set(obs_clean.keys()) & set(om_by_hr.keys())):
+        open_hr = target_hr - timedelta(hours=1)
+        if open_hr not in obs_clean or open_hr not in om_by_hr:
+            continue
+        live_obs = obs_clean[open_hr]
+        target_obs = obs_clean[target_hr]
+        hrrr_open = om_by_hr[open_hr]
+        hrrr_targ = om_by_hr[target_hr]
+        recent = [
+            obs_clean[open_hr - timedelta(hours=lag)]["tmpf"]
+            for lag in (3, 2, 1)
+            if (open_hr - timedelta(hours=lag)) in obs_clean
+        ]
+        is_day = 7 <= target_hr.hour <= 18
+        snapshots.append(
+            FeatureSnapshot(
+                event_id=f"HIST-{station.station_id}-{target_hr.strftime('%Y%m%d%H')}",
+                station_id=station.station_id,
+                target_time=target_hr,
+                baseline=BaselineForecast(
+                    source="noaa_hrrr_conus",
+                    issued_at=open_hr,
+                    current_value_forecast=hrrr_open["hrrr_temp"],
+                    target_value_forecast=hrrr_targ["hrrr_temp"],
+                    forecast_std=1.0,
+                    covariates={
+                        "cloud_cover": hrrr_open["cloud_cover"],
+                        "dewpoint": hrrr_open["dewpoint"],
+                        "wind_speed": hrrr_open["wind_speed"],
+                        "solar_flux": hrrr_open["solar_flux"],
+                    },
+                ),
+                live=LiveSensorReading(
+                    station_id=station.station_id,
+                    observed_at=open_hr,
+                    actual_value=live_obs["tmpf"],
+                    recent_values=recent,
+                    covariates={
+                        "cloud_cover": live_obs["cloud_cover"],
+                        "dewpoint": live_obs["dwpf"],
+                        "wind_speed": live_obs["sknt"],
+                        "solar_flux": max(0.0, 1.0 - live_obs["cloud_cover"]) if is_day else 0.0,
+                    },
+                ),
+            )
+        )
+        realized_deltas.append(target_obs["tmpf"] - live_obs["tmpf"])
+        nbm_means.append(hrrr_targ["nbm_temp"])
+
+    return snapshots, realized_deltas, nbm_means
