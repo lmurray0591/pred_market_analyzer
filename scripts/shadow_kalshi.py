@@ -246,7 +246,7 @@ async def _fetch_event_results(
     return results
 
 
-async def cmd_score(input_path: Path, base_url: str) -> None:
+async def cmd_score(input_path: Path, base_url: str) -> str:
     """Resolve shadow_records.jsonl against Kalshi GET /markets and report paper performance."""
     if not input_path.exists():
         raise FileNotFoundError(f"Shadow records file not found: {input_path}")
@@ -259,8 +259,9 @@ async def cmd_score(input_path: Path, base_url: str) -> None:
                 records.append(json.loads(stripped))
 
     if not records:
-        print(f"No records found in {input_path}.")
-        return
+        msg = f"No records found in {input_path}."
+        print(msg)
+        return msg
 
     event_ids = {str(r["event_id"]) for r in records if r.get("event_id")}
     async with httpx.AsyncClient(
@@ -321,39 +322,138 @@ async def cmd_score(input_path: Path, base_url: str) -> None:
                 if net_usd > 0.0:
                     wins += 1
 
-    print("=" * 72)
-    print(f"KALSHI SHADOW SCORING REPORT ({input_path})")
-    print("=" * 72)
-    print(
-        f"Snapshots: {len(records)} | Events: {len(event_ids)} | "
-        f"Settled Rungs: {settled_rungs} | Pending Rungs: {pending_rungs}"
-    )
+    lines: list[str] = [
+        "=" * 72,
+        f"KALSHI SHADOW SCORING REPORT ({input_path})",
+        f"Updated: {datetime.now(UTC).isoformat()}",
+        "=" * 72,
+        (
+            f"Snapshots: {len(records)} | Events: {len(event_ids)} | "
+            f"Settled Rungs: {settled_rungs} | Pending Rungs: {pending_rungs}"
+        ),
+    ]
 
     if settled_rungs == 0:
-        print("No settled rungs available yet (markets are still open/unfinalized).")
-        return
-
-    model_brier = float(np.mean(model_sq_errors)) if model_sq_errors else None
-    market_brier = float(np.mean(market_sq_errors)) if market_sq_errors else None
-    model_bs_str = f"{model_brier:.4f}" if model_brier is not None else "N/A"
-    mkt_bs_str = f"{market_brier:.4f}" if market_brier is not None else "N/A"
-    print(f"Model Brier Score     : {model_bs_str} (n={len(model_sq_errors)})")
-    print(f"Market Mid Brier Score: {mkt_bs_str} (n={len(market_sq_errors)})")
-
-    if trade_pnls:
-        n_trades = len(trade_pnls)
-        win_rate = wins / n_trades
-        corr_p, corr_s = edge_realized_correlation(perceived_edges, realized_returns)
-        corr_p_str = f"{corr_p:+.3f}" if corr_p is not None else "N/A"
-        corr_s_str = f"{corr_s:+.3f}" if corr_s is not None else "N/A"
-        print(f"Settled Paper Trades  : {n_trades} | Win Rate: {win_rate:.1%}")
-        print(
-            f"Paper Gross P&L       : ${sum(trade_gross):,.2f} | "
-            f"Fees: ${sum(trade_fees):,.2f} | Net P&L: ${sum(trade_pnls):,.2f}"
-        )
-        print(f"Edge-vs-Realized Corr : Pearson={corr_p_str} | Spearman={corr_s_str}")
+        lines.append("No settled rungs available yet (markets are still open/unfinalized).")
     else:
-        print("Settled Paper Trades  : 0 (no signals triggered above min_net_edge)")
+        model_brier = float(np.mean(model_sq_errors)) if model_sq_errors else None
+        market_brier = float(np.mean(market_sq_errors)) if market_sq_errors else None
+        model_bs_str = f"{model_brier:.4f}" if model_brier is not None else "N/A"
+        mkt_bs_str = f"{market_brier:.4f}" if market_brier is not None else "N/A"
+        lines.append(f"Model Brier Score     : {model_bs_str} (n={len(model_sq_errors)})")
+        lines.append(f"Market Mid Brier Score: {mkt_bs_str} (n={len(market_sq_errors)})")
+
+        if trade_pnls:
+            n_trades = len(trade_pnls)
+            win_rate = wins / n_trades
+            corr_p, corr_s = edge_realized_correlation(perceived_edges, realized_returns)
+            corr_p_str = f"{corr_p:+.3f}" if corr_p is not None else "N/A"
+            corr_s_str = f"{corr_s:+.3f}" if corr_s is not None else "N/A"
+            lines.append(f"Settled Paper Trades  : {n_trades} | Win Rate: {win_rate:.1%}")
+            lines.append(
+                f"Paper Gross P&L       : ${sum(trade_gross):,.2f} | "
+                f"Fees: ${sum(trade_fees):,.2f} | Net P&L: ${sum(trade_pnls):,.2f}"
+            )
+            lines.append(f"Edge-vs-Realized Corr : Pearson={corr_p_str} | Spearman={corr_s_str}")
+        else:
+            lines.append("Settled Paper Trades  : 0 (no signals triggered above min_net_edge)")
+
+    report = "\n".join(lines)
+    print(report)
+    return report
+
+
+def _seconds_until_next_hour_minute(align_minute: int) -> float:
+    now = datetime.now(UTC)
+    candidate = now.replace(minute=align_minute, second=0, microsecond=0)
+    if candidate <= now:
+        candidate += timedelta(hours=1)
+    return (candidate - now).total_seconds()
+
+
+async def cmd_loop(
+    series_list: list[str],
+    output_path: Path,
+    report_path: Path,
+    min_net_edge: float,
+    max_lots: int,
+    benchmark_only: bool,
+    align_minute: int,
+    base_url: str,
+    max_cycles: int | None,
+) -> None:
+    """Run record + score hourly at `align_minute` past each hour and save the latest report."""
+    cycle = 0
+    while max_cycles is None or cycle < max_cycles:
+        cycle += 1
+        print(
+            f"\n[CYCLE {cycle} @ {datetime.now(UTC).strftime('%Y-%m-%d %H:%M:%S UTC')}] "
+            f"Recording & scoring...",
+            flush=True,
+        )
+        try:
+            await cmd_record(
+                series_list=series_list,
+                output_path=output_path,
+                min_net_edge=min_net_edge,
+                max_lots=max_lots,
+                benchmark_only=benchmark_only,
+            )
+        except Exception as exc:
+            print(f"[ERROR] record failed: {exc}", flush=True)
+
+        if output_path.exists():
+            try:
+                report = await cmd_score(input_path=output_path, base_url=base_url)
+                report_path.parent.mkdir(parents=True, exist_ok=True)
+                report_path.write_text(report + "\n", encoding="utf-8")
+            except Exception as exc:
+                print(f"[ERROR] score failed: {exc}", flush=True)
+
+        if max_cycles is not None and cycle >= max_cycles:
+            break
+
+        sleep_sec = _seconds_until_next_hour_minute(align_minute)
+        next_run = datetime.now(UTC) + timedelta(seconds=sleep_sec)
+        print(
+            f"[SLEEP] Next cycle at {next_run.strftime('%Y-%m-%d %H:%M:%S UTC')} "
+            f"({sleep_sec / 60.0:.1f} min).",
+            flush=True,
+        )
+        await asyncio.sleep(sleep_sec)
+
+
+def _add_record_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--series",
+        nargs="+",
+        default=["KXTEMPLAXHS", "KXTEMPNYCHS"],
+        help="Kalshi series or ICAO stations (default: KXTEMPLAXHS KXTEMPNYCHS).",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("shadow_records.jsonl"),
+        help="Output JSONL file path (default: shadow_records.jsonl).",
+    )
+    parser.add_argument(
+        "--min-net-edge",
+        type=float,
+        default=0.10,
+        help="Minimum net edge after fees to emit a paper signal (default: 0.10).",
+    )
+    parser.add_argument(
+        "--max-lots",
+        type=int,
+        default=100,
+        help="Max paper contracts per signal (default: 100).",
+    )
+    parser.add_argument(
+        "--benchmark-only",
+        action="store_true",
+        default=False,
+        help="Forecast purely from live NOAA HRRR + NBM without demo-fitted XGB/MLP.",
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -365,36 +465,7 @@ def _build_parser() -> argparse.ArgumentParser:
     rec_p = sub.add_parser(
         "record", help="Record live NOAA + Kalshi orderbook snapshots & signals."
     )
-    rec_p.add_argument(
-        "--series",
-        nargs="+",
-        default=["KXTEMPLAXHS", "KXTEMPNYCHS"],
-        help="Kalshi series or ICAO stations (default: KXTEMPLAXHS KXTEMPNYCHS).",
-    )
-    rec_p.add_argument(
-        "--output",
-        type=Path,
-        default=Path("shadow_records.jsonl"),
-        help="Output JSONL file path (default: shadow_records.jsonl).",
-    )
-    rec_p.add_argument(
-        "--min-net-edge",
-        type=float,
-        default=0.10,
-        help="Minimum net edge after fees to emit a paper signal (default: 0.10).",
-    )
-    rec_p.add_argument(
-        "--max-lots",
-        type=int,
-        default=100,
-        help="Max paper contracts per signal (default: 100).",
-    )
-    rec_p.add_argument(
-        "--benchmark-only",
-        action="store_true",
-        default=False,
-        help="Forecast purely from live NOAA HRRR + NBM without demo-fitted XGB/MLP.",
-    )
+    _add_record_args(rec_p)
 
     score_p = sub.add_parser(
         "score", help="Score shadow_records.jsonl against settled Kalshi markets."
@@ -406,6 +477,34 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Input JSONL file path (default: shadow_records.jsonl).",
     )
     score_p.add_argument(
+        "--base-url",
+        default=KALSHI_BASE_URL,
+        help="Kalshi REST v2 base URL.",
+    )
+
+    loop_p = sub.add_parser(
+        "loop", help="Run record + score hourly and write updated report to disk."
+    )
+    _add_record_args(loop_p)
+    loop_p.add_argument(
+        "--report",
+        type=Path,
+        default=Path("shadow_report.txt"),
+        help="Path to write latest scoring report (default: shadow_report.txt).",
+    )
+    loop_p.add_argument(
+        "--align-minute",
+        type=int,
+        default=2,
+        help="UTC minute past each hour to run record+score (default: 2).",
+    )
+    loop_p.add_argument(
+        "--max-cycles",
+        type=int,
+        default=None,
+        help="Optional max hourly cycles before exiting (default: run indefinitely).",
+    )
+    loop_p.add_argument(
         "--base-url",
         default=KALSHI_BASE_URL,
         help="Kalshi REST v2 base URL.",
@@ -427,6 +526,20 @@ def main() -> None:
         )
     elif args.subcommand == "score":
         asyncio.run(cmd_score(input_path=args.input, base_url=args.base_url))
+    elif args.subcommand == "loop":
+        asyncio.run(
+            cmd_loop(
+                series_list=args.series,
+                output_path=args.output,
+                report_path=args.report,
+                min_net_edge=args.min_net_edge,
+                max_lots=args.max_lots,
+                benchmark_only=args.benchmark_only,
+                align_minute=args.align_minute,
+                base_url=args.base_url,
+                max_cycles=args.max_cycles,
+            )
+        )
 
 
 if __name__ == "__main__":

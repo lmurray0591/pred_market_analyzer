@@ -49,6 +49,7 @@ data/processed/
 *.pt
 *.ubj
 shadow_records.jsonl
+shadow_report.txt
 
 # OS / IDE
 .DS_Store
