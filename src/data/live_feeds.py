@@ -29,6 +29,7 @@ from src.models.benchmark_feed import GaussianBenchmarkAdapter, NBMHourlyEntry
 logger = logging.getLogger(__name__)
 
 AWC_METAR_URL = "https://aviationweather.gov/api/data/metar"
+NWS_OBS_URL = "https://api.weather.gov/stations/{station_id}/observations/latest"
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 IEM_MOS_URL = "https://mesonet.agron.iastate.edu/api/1/mos.json"
 
@@ -144,22 +145,83 @@ class AviationWeatherMETARClient:
         self.base_url = base_url
         self.timeout = timeout
 
+    async def _fetch_nws_latest(
+        self, client: httpx.AsyncClient, station_id: str
+    ) -> tuple[datetime, float, float | None, float | None, float | None] | None:
+        """Fetch sub-hourly NWS observation (temp_f, dewpoint_f, wind_kt, cloud_frac)."""
+        url = NWS_OBS_URL.format(station_id=station_id.upper())
+        try:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            props = resp.json().get("properties", {})
+            ts_raw = props.get("timestamp")
+            temp_c = (props.get("temperature") or {}).get("value")
+            if not isinstance(ts_raw, str) or not isinstance(temp_c, (int, float)):
+                return None
+            obs_dt = _parse_iso_utc(ts_raw)
+            dewp_c = (props.get("dewpoint") or {}).get("value")
+            wind_kmh = (props.get("windSpeed") or {}).get("value")
+            layers = props.get("cloudLayers") or []
+            cover_map = {"CLR": 0.0, "SKC": 0.0, "FEW": 0.25, "SCT": 0.50, "BKN": 0.75, "OVC": 1.0, "VV": 1.0}
+            cloud_frac: float | None = None
+            if isinstance(layers, list) and layers:
+                cloud_frac = max(
+                    (
+                        cover_map.get(str(layer.get("amount", "")).upper(), 0.0)
+                        for layer in layers
+                        if isinstance(layer, dict)
+                    ),
+                    default=0.0,
+                )
+            return (
+                obs_dt,
+                round(celsius_to_fahrenheit(float(temp_c)), 2),
+                round(celsius_to_fahrenheit(float(dewp_c)), 2) if isinstance(dewp_c, (int, float)) else None,
+                round(float(wind_kmh) * 0.539957, 2) if isinstance(wind_kmh, (int, float)) else None,
+                cloud_frac,
+            )
+        except Exception:
+            return None
+
     async def fetch_latest(self, station_id: str, hours: int = 6) -> LiveSensorReading:
         """Fetch latest METAR reading plus recent chronological temperatures for lag features."""
         params = {"ids": station_id.upper(), "hours": str(hours), "format": "json"}
+        nws_latest: tuple[datetime, float, float | None, float | None, float | None] | None = None
         if self._external_client is not None:
             resp = await self._external_client.get(self.base_url, params=params)
         else:
             async with httpx.AsyncClient(
                 timeout=self.timeout, headers=DEFAULT_HTTP_HEADERS
             ) as client:
-                resp = await client.get(self.base_url, params=params)
+                resp, nws_latest = await asyncio.gather(
+                    client.get(self.base_url, params=params),
+                    self._fetch_nws_latest(client, station_id),
+                )
         resp.raise_for_status()
         records = resp.json()
         if not isinstance(records, list) or not records:
             raise ValueError(f"No METAR records returned by AviationWeather for {station_id}")
 
-        return self.parse_awc_records(records, station_id=station_id.upper())
+        reading = self.parse_awc_records(records, station_id=station_id.upper())
+        if nws_latest is not None and nws_latest[0] > reading.observed_at:
+            obs_dt, temp_f, dewp_f, wind_kt, cloud_frac = nws_latest
+            covs = dict(reading.covariates)
+            if dewp_f is not None:
+                covs["dewpoint"] = dewp_f
+            if wind_kt is not None:
+                covs["wind_speed"] = wind_kt
+            if cloud_frac is not None:
+                covs["cloud_cover"] = cloud_frac
+                covs["solar_flux"] = max(0.0, 1.0 - cloud_frac)
+            reading = reading.model_copy(
+                update={
+                    "observed_at": obs_dt,
+                    "actual_value": temp_f,
+                    "recent_values": [*reading.recent_values[-3:], reading.actual_value],
+                    "covariates": covs,
+                }
+            )
+        return reading
 
     @classmethod
     def parse_awc_records(

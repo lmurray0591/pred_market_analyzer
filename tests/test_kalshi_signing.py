@@ -177,3 +177,30 @@ def test_max_net_edge_and_seed_existing_positions() -> None:
     surv = np.tile(np.array([0.85, 0.55, 0.25]), (40, 1))
     cal = ens.calibrate_temperature({"a": surv, "b": surv}, deltas=deltas, realized_deltas=y)
     assert sum(cal.weights.values()) <= sum(ens.weights.values()) + 1e-9
+
+
+def test_market_prior_logit_shrinkage_and_prob_clamp() -> None:
+    from src.execution.edge import EdgeCalculator, KalshiFeeModel
+    from src.schemas import OrderbookLevel, OrderbookSnapshot, RiskLimits
+
+    limits = RiskLimits(
+        min_net_edge=0.10,
+        max_net_edge=0.45,
+        min_executable_price=0.25,
+        max_executable_price=0.75,
+        market_prior_weight=0.20,
+        prob_floor=0.04,
+        prob_ceil=0.96,
+    )
+    calc = EdgeCalculator(fee_model=KalshiFeeModel(), risk_limits=limits)
+    snap = OrderbookSnapshot(
+        market_id="MKT-T50",
+        event_id="EV-2",
+        threshold=50.0,
+        bids=[OrderbookLevel(price=0.58, size=10)],
+        asks=[OrderbookLevel(price=0.60, size=10)],
+    )
+    sig = calc.evaluate_rung(snap, model_prob=0.998)
+    assert sig is not None
+    # Clamped to 0.96, then shrunk 20% in logit space toward midpoint 0.59 (< 0.95)
+    assert 0.85 < sig.model_prob < 0.95

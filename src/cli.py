@@ -95,13 +95,19 @@ def _build_parser() -> argparse.ArgumentParser:
         "--min-price",
         type=float,
         default=None,
-        help="Minimum executable YES price (defaults to 0.10 for live-snipe, 0.02 otherwise).",
+        help="Minimum executable YES price (defaults to 0.25 for live-snipe, 0.02 otherwise).",
     )
     parser.add_argument(
         "--max-price",
         type=float,
         default=None,
-        help="Maximum executable YES price (defaults to 0.90 for live-snipe, 0.98 otherwise).",
+        help="Maximum executable YES price (defaults to 0.75 for live-snipe, 0.98 otherwise).",
+    )
+    parser.add_argument(
+        "--market-prior-weight",
+        type=float,
+        default=None,
+        help="Logit-space market midpoint shrinkage weight (defaults to 0.20 for live-snipe, 0.0 otherwise).",
     )
     parser.add_argument(
         "--max-lots",
@@ -716,14 +722,21 @@ def main() -> None:
     snipe_window = args.snipe_window if is_kalshi_live_cmd else 900.0
     max_event_lots = max(args.max_lots * 5, 500) if args.max_lots >= 100 else max(args.max_lots * 2, args.max_lots)
     min_exec_price = (
-        args.min_price if args.min_price is not None else (0.10 if args.command == "live-snipe" else 0.02)
+        args.min_price if args.min_price is not None else (0.25 if args.command == "live-snipe" else 0.02)
     )
     max_exec_price = (
-        args.max_price if args.max_price is not None else (0.90 if args.command == "live-snipe" else 0.98)
+        args.max_price if args.max_price is not None else (0.75 if args.command == "live-snipe" else 0.98)
     )
     max_edge_cap = (
         args.max_net_edge if args.max_net_edge is not None else (0.45 if args.command == "live-snipe" else 1.0)
     )
+    mkt_prior_w = (
+        args.market_prior_weight
+        if args.market_prior_weight is not None
+        else (0.20 if args.command == "live-snipe" else 0.0)
+    )
+    p_floor = 0.04 if args.command == "live-snipe" else 0.0
+    p_ceil = 0.96 if args.command == "live-snipe" else 1.0
     limits = RiskLimits(
         max_lots_per_trade=args.max_lots,
         max_lots_per_rung=args.max_lots,
@@ -734,6 +747,9 @@ def main() -> None:
         max_net_edge=max_edge_cap,
         min_executable_price=min_exec_price,
         max_executable_price=max_exec_price,
+        market_prior_weight=mkt_prior_w,
+        prob_floor=p_floor,
+        prob_ceil=p_ceil,
         snipe_window_seconds=snipe_window,
     )
     config = SniperConfig(

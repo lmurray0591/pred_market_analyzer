@@ -319,6 +319,24 @@ class RiskLimits(BaseModel):
     )
     min_executable_price: float = Field(default=0.02, ge=0.01, lt=0.50)
     max_executable_price: float = Field(default=0.98, gt=0.50, le=0.99)
+    market_prior_weight: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=0.50,
+        description="Logit-space shrinkage weight toward market midpoint (0.0 disables).",
+    )
+    prob_floor: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=0.20,
+        description="Lower clamp on effective model probability to prevent tail overconfidence.",
+    )
+    prob_ceil: float = Field(
+        default=1.0,
+        ge=0.80,
+        le=1.0,
+        description="Upper clamp on effective model probability to prevent tail overconfidence.",
+    )
 
     @model_validator(mode="after")
     def _validate_consistency(self) -> RiskLimits:

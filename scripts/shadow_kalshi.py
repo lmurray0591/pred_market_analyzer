@@ -214,9 +214,10 @@ async def cmd_record(
     max_lots: int,
     benchmark_only: bool,
     history_days: int = 60,
-    min_price: float = 0.10,
-    max_price: float = 0.90,
+    min_price: float = 0.25,
+    max_price: float = 0.75,
     max_net_edge: float = 0.45,
+    market_prior_weight: float = 0.20,
     allow_duplicates: bool = False,
 ) -> None:
     """Record live NOAA + Kalshi orderbook snapshots and paper signals to JSONL."""
@@ -228,6 +229,9 @@ async def cmd_record(
         max_net_edge=max_net_edge,
         min_executable_price=min_price,
         max_executable_price=max_price,
+        market_prior_weight=market_prior_weight,
+        prob_floor=0.04,
+        prob_ceil=0.96,
     )
     seen_events: set[tuple[str, str]] | None = None
     if not allow_duplicates and output_path.exists():
@@ -525,14 +529,14 @@ def _add_record_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--min-price",
         type=float,
-        default=0.10,
-        help="Minimum executable YES price to trade (filters noisy tails, default: 0.10).",
+        default=0.25,
+        help="Minimum executable YES price to trade (default: 0.25).",
     )
     parser.add_argument(
         "--max-price",
         type=float,
-        default=0.90,
-        help="Maximum executable YES price to trade (filters noisy tails, default: 0.90).",
+        default=0.75,
+        help="Maximum executable YES price to trade (default: 0.75).",
     )
     parser.add_argument(
         "--max-lots",

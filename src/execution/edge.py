@@ -13,6 +13,8 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 
+from scipy.special import expit, logit
+
 from src.schemas import (
     EdgeSignal,
     ForecastDistribution,
@@ -134,6 +136,15 @@ class EdgeCalculator:
         spread = snapshot.spread
         if spread is not None and spread > self.risk_limits.max_spread + 1e-12:
             return None
+
+        eff_prob = min(max(model_prob, self.risk_limits.prob_floor), self.risk_limits.prob_ceil)
+        if self.risk_limits.market_prior_weight > 0.0 and snapshot.midpoint is not None:
+            w = self.risk_limits.market_prior_weight
+            p_m = min(max(eff_prob, 1e-4), 1.0 - 1e-4)
+            p_mkt = min(max(snapshot.midpoint, 0.01), 0.99)
+            eff_prob = float(expit((1.0 - w) * float(logit(p_m)) + w * float(logit(p_mkt))))
+            eff_prob = min(max(eff_prob, self.risk_limits.prob_floor), self.risk_limits.prob_ceil)
+        model_prob = eff_prob
 
         candidates: list[EdgeSignal] = []
 
