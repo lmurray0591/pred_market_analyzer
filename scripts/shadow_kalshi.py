@@ -285,17 +285,24 @@ async def _fetch_event_results(
 ) -> dict[str, str]:
     """Query Kalshi public GET /markets for each event_id and return {ticker: result}."""
     results: dict[str, str] = {}
-    for event_id in sorted(event_ids):
-        resp = await client.get(
-            "/markets",
-            params={"event_ticker": event_id, "limit": "100"},
-        )
-        resp.raise_for_status()
-        for m in resp.json().get("markets", []) or []:
-            ticker = str(m.get("ticker", ""))
-            res = str(m.get("result", "")).strip().lower()
-            if ticker and res in {"yes", "no"}:
-                results[ticker] = res
+    for idx, event_id in enumerate(sorted(event_ids)):
+        if idx > 0:
+            await asyncio.sleep(0.25)
+        for attempt in range(4):
+            resp = await client.get(
+                "/markets",
+                params={"event_ticker": event_id, "limit": "100"},
+            )
+            if resp.status_code == 429:
+                await asyncio.sleep(1.5 * (attempt + 1))
+                continue
+            resp.raise_for_status()
+            for m in resp.json().get("markets", []) or []:
+                ticker = str(m.get("ticker", ""))
+                res = str(m.get("result", "")).strip().lower()
+                if ticker and res in {"yes", "no"}:
+                    results[ticker] = res
+            break
     return results
 
 
