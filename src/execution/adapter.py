@@ -658,6 +658,8 @@ class KalshiAdapter(ExchangeAdapter):
         headers = self.sign_request("POST", "/portfolio/events/orders")
         client = self._get_client()
         resp = await client.post("/portfolio/events/orders", json=v2_payload, headers=headers)
+        if resp.is_error:
+            logger.error("Kalshi V2 order rejected (%s): %s | payload=%s", resp.status_code, resp.text, v2_payload)
         resp.raise_for_status()
         body = resp.json()
         data = body.get("order", body)
