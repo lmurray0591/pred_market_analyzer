@@ -433,6 +433,26 @@ class KalshiAdapter(ExchangeAdapter):
         }
 
     @staticmethod
+    def build_kalshi_order_v2_payload(order: OrderRequest) -> dict[str, Any]:
+        """Build Kalshi Create Order (V2) `/portfolio/events/orders` JSON payload.
+
+        Uses single-book `bid` (BUY_YES) / `ask` (SELL_YES) side and fixed-point dollar strings.
+        """
+        tif_map = {
+            OrderType.IOC: "immediate_or_cancel",
+            OrderType.FOK: "fill_or_kill",
+            OrderType.LIMIT: "good_till_canceled",
+        }
+        return {
+            "ticker": order.market_id,
+            "client_order_id": order.client_order_id,
+            "side": "bid" if order.side == OrderSide.BUY_YES else "ask",
+            "count": f"{order.quantity:.2f}",
+            "price": f"{order.limit_price:.4f}",
+            "time_in_force": tif_map[order.order_type],
+        }
+
+    @staticmethod
     def parse_kalshi_orderbook_message(
         msg: dict[str, Any],
         event_id: str,
@@ -634,41 +654,29 @@ class KalshiAdapter(ExchangeAdapter):
         if not self.has_credentials:
             raise PermissionError("Kalshi live order blocked: missing Kalshi API credentials")
 
-        headers = self.sign_request("POST", "/portfolio/orders")
+        v2_payload = self.build_kalshi_order_v2_payload(order)
+        headers = self.sign_request("POST", "/portfolio/events/orders")
         client = self._get_client()
-        resp = await client.post("/portfolio/orders", json=payload, headers=headers)
+        resp = await client.post("/portfolio/events/orders", json=v2_payload, headers=headers)
         resp.raise_for_status()
         body = resp.json()
         data = body.get("order", body)
 
-        fill_count = int(
-            data.get("fill_count")
-            if data.get("fill_count") is not None
-            else int(data.get("taker_fill_count", 0)) + int(data.get("maker_fill_count", 0))
-        )
-        raw_status = str(data.get("status", "")).lower()
+        fill_count = int(float(data.get("fill_count") or 0))
         if fill_count >= order.quantity:
             status = OrderStatus.FILLED
         elif fill_count > 0:
             status = OrderStatus.PARTIAL
-        elif raw_status in {"canceled", "cancelled"}:
-            status = OrderStatus.CANCELLED
         else:
             status = OrderStatus.CANCELLED
 
-        avg_price = order.limit_price
-        if fill_count > 0:
-            total_cost_cents = int(data.get("taker_fill_cost", 0)) + int(
-                data.get("maker_fill_cost", 0)
-            )
-            if total_cost_cents > 0:
-                raw_avg = (total_cost_cents / fill_count) / 100.0
-                avg_price = raw_avg if order.side == OrderSide.BUY_YES else max(0.0, 1.0 - raw_avg)
+        avg_fill_raw = data.get("average_fill_price")
+        avg_price = float(avg_fill_raw) if avg_fill_raw is not None else order.limit_price
 
-        raw_fees_cents = int(data.get("taker_fees", 0)) + int(data.get("maker_fees", 0))
+        avg_fee_raw = data.get("average_fee_paid")
         fee_usd = (
-            raw_fees_cents / 100.0
-            if raw_fees_cents > 0
+            float(avg_fee_raw) * fill_count
+            if avg_fee_raw is not None and fill_count > 0
             else self.fee_model.total_fee_usd(avg_price, fill_count, order.side)
         )
 

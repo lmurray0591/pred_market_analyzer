@@ -78,21 +78,20 @@ async def test_kalshi_live_submit_balance_and_cancel_with_mock_transport() -> No
         seen_requests.append((request.method, request.url.path, dict(request.headers)))
         if request.method == "GET" and request.url.path.endswith("/portfolio/balance"):
             return httpx.Response(200, json={"balance": 4250})
-        if request.method == "POST" and request.url.path.endswith("/portfolio/orders"):
+        if request.method == "POST" and request.url.path.endswith("/portfolio/events/orders"):
             payload = json.loads(request.content.decode("utf-8"))
             assert payload["ticker"] == "KXTEMPLAXHS-26DEC0423-T58"
-            assert payload["side"] == "yes"
+            assert payload["side"] == "bid"
+            assert payload["count"] == "5.00"
             return httpx.Response(
                 201,
                 json={
-                    "order": {
-                        "order_id": "kalshi-live-ord-1",
-                        "client_order_id": payload["client_order_id"],
-                        "status": "executed",
-                        "fill_count": 5,
-                        "taker_fill_cost": 220,
-                        "taker_fees": 9,
-                    }
+                    "order_id": "kalshi-live-ord-1",
+                    "client_order_id": payload["client_order_id"],
+                    "fill_count": "5.00",
+                    "remaining_count": "0.00",
+                    "average_fill_price": "0.4400",
+                    "average_fee_paid": "0.0180",
                 },
             )
         if request.method == "DELETE" and "/portfolio/orders/" in request.url.path:
