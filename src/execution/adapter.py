@@ -514,10 +514,26 @@ class KalshiAdapter(ExchangeAdapter):
             sequence=seq_val,
         )
 
+    async def _get_with_retry(
+        self,
+        path: str,
+        params: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None,
+        max_attempts: int = 4,
+    ) -> httpx.Response:
+        """Read-only GET with bounded backoff on 429/502/503 responses."""
+        client = self._get_client()
+        for attempt in range(max_attempts):
+            resp = await client.get(path, params=params, headers=headers)
+            if resp.status_code in {429, 502, 503} and attempt + 1 < max_attempts:
+                await asyncio.sleep(1.5 * (2**attempt))
+                continue
+            return resp
+        return resp
+
     async def fetch_open_events_for_series(self, series_ticker: str) -> list[str]:
         """Discover currently open threshold-ladder event tickers for a Kalshi series."""
-        client = self._get_client()
-        resp = await client.get(
+        resp = await self._get_with_retry(
             "/markets",
             params={"series_ticker": series_ticker.upper(), "status": "open", "limit": "100"},
         )
@@ -542,8 +558,7 @@ class KalshiAdapter(ExchangeAdapter):
 
     async def fetch_event_rungs(self, event_id: str) -> list[MarketRung]:
         """Fetch all open `greater`-type threshold rungs for `event_id` via public REST v2."""
-        client = self._get_client()
-        resp = await client.get(
+        resp = await self._get_with_retry(
             "/markets",
             params={"event_ticker": event_id.upper(), "status": "open", "limit": "100"},
         )
@@ -572,9 +587,8 @@ class KalshiAdapter(ExchangeAdapter):
         self, market_id: str, event_id: str, threshold: float
     ) -> OrderbookSnapshot:
         """Fetch live public L2 orderbook via `GET /markets/{market_id}/orderbook`."""
-        client = self._get_client()
         safe_market_id = quote(market_id, safe="")
-        resp = await client.get(f"/markets/{safe_market_id}/orderbook")
+        resp = await self._get_with_retry(f"/markets/{safe_market_id}/orderbook")
         resp.raise_for_status()
         self._seq_counter += 1
         return self.parse_kalshi_orderbook_message(
@@ -627,8 +641,7 @@ class KalshiAdapter(ExchangeAdapter):
     async def fetch_balance(self) -> float:
         """Fetch available Kalshi cash balance in USD via signed GET /portfolio/balance."""
         headers = self.sign_request("GET", "/portfolio/balance")
-        client = self._get_client()
-        resp = await client.get("/portfolio/balance", headers=headers)
+        resp = await self._get_with_retry("/portfolio/balance", headers=headers)
         resp.raise_for_status()
         cents = float(resp.json().get("balance", 0))
         return cents / 100.0
@@ -639,8 +652,7 @@ class KalshiAdapter(ExchangeAdapter):
         params: dict[str, str] = {"limit": "100"}
         if event_id:
             params["event_ticker"] = event_id
-        client = self._get_client()
-        resp = await client.get("/portfolio/positions", params=params, headers=headers)
+        resp = await self._get_with_retry("/portfolio/positions", params=params, headers=headers)
         resp.raise_for_status()
         out: dict[str, int] = {}
         for pos in resp.json().get("market_positions", []) or []:

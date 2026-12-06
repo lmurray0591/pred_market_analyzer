@@ -15,9 +15,12 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+import json
 import logging
 import math
+import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
@@ -122,6 +125,22 @@ def _parse_iso_utc(raw: str) -> datetime:
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
 
 
+async def _get_with_retry(
+    client: httpx.AsyncClient,
+    url: str,
+    params: object = None,
+    max_attempts: int = 4,
+) -> httpx.Response:
+    """GET with bounded backoff on transient 429/502/503 responses."""
+    for attempt in range(max_attempts):
+        resp = await client.get(url, params=params)  # type: ignore[arg-type]
+        if resp.status_code in {429, 502, 503} and attempt + 1 < max_attempts:
+            await asyncio.sleep(1.5 * (2**attempt))
+            continue
+        return resp
+    return resp
+
+
 def _cloud_fraction_from_awc(clouds: list[dict[str, object]] | None) -> float:
     cover_map = {"CLR": 0.0, "SKC": 0.0, "FEW": 0.25, "SCT": 0.50, "BKN": 0.75, "OVC": 1.0, "VV": 1.0}
     if not clouds:
@@ -188,13 +207,13 @@ class AviationWeatherMETARClient:
         params = {"ids": station_id.upper(), "hours": str(hours), "format": "json"}
         nws_latest: tuple[datetime, float, float | None, float | None, float | None] | None = None
         if self._external_client is not None:
-            resp = await self._external_client.get(self.base_url, params=params)
+            resp = await _get_with_retry(self._external_client, self.base_url, params=params)
         else:
             async with httpx.AsyncClient(
                 timeout=self.timeout, headers=DEFAULT_HTTP_HEADERS
             ) as client:
                 resp, nws_latest = await asyncio.gather(
-                    client.get(self.base_url, params=params),
+                    _get_with_retry(client, self.base_url, params=params),
                     self._fetch_nws_latest(client, station_id),
                 )
         resp.raise_for_status()
@@ -324,12 +343,12 @@ class OpenMeteoNOAAModelClient:
             "forecast_days": "2",
         }
         if self._external_client is not None:
-            resp = await self._external_client.get(self.base_url, params=params)
+            resp = await _get_with_retry(self._external_client, self.base_url, params=params)
         else:
             async with httpx.AsyncClient(
                 timeout=self.timeout, headers=DEFAULT_HTTP_HEADERS
             ) as client:
-                resp = await client.get(self.base_url, params=params)
+                resp = await _get_with_retry(client, self.base_url, params=params)
         resp.raise_for_status()
         payload = resp.json()
         return self.parse_open_meteo_payload(
@@ -616,13 +635,29 @@ def _parse_asos_float(val: str | None) -> float | None:
 async def fetch_historical_training_samples(
     station_id: str,
     days: int = 60,
+    cache_ttl_seconds: float = 6.0 * 3600.0,
 ) -> tuple[list[FeatureSnapshot], list[float], list[float]]:
     """Fetch aligned historical IEM ASOS METAR + Open-Meteo HRRR/NBM samples for live training.
 
-    Returns:
-        (snapshots, realized_deltas, nbm_target_means) ordered chronologically.
+    Caches the aligned dataset under `~/.cache/pred_market_analyzer/` for `cache_ttl_seconds`
+    (default 6 hours) to avoid repeated 60-day Open-Meteo calls.
     """
     station = resolve_station(station_id)
+    cache_dir = Path.home() / ".cache" / "pred_market_analyzer"
+    cache_file = cache_dir / f"hist_{station.station_id}_{days}d.json"
+    if cache_ttl_seconds > 0 and cache_file.exists():
+        age = time.time() - cache_file.stat().st_mtime
+        if age < cache_ttl_seconds:
+            try:
+                cached = json.loads(cache_file.read_text(encoding="utf-8"))
+                snaps = [FeatureSnapshot.model_validate(s) for s in cached["snapshots"]]
+                deltas = [float(x) for x in cached["realized_deltas"]]
+                nbms = [float(x) for x in cached["nbm_means"]]
+                if snaps:
+                    return snaps, deltas, nbms
+            except Exception:
+                pass
+
     asos_id = station.station_id[1:] if len(station.station_id) == 4 and station.station_id.startswith("K") else station.station_id
     end_dt = datetime.now(UTC)
     start_dt = end_dt - timedelta(days=days + 1)
@@ -662,8 +697,8 @@ async def fetch_historical_training_samples(
 
     async with httpx.AsyncClient(timeout=30.0, headers=DEFAULT_HTTP_HEADERS) as client:
         asos_resp, om_resp = await asyncio.gather(
-            client.get(IEM_ASOS_URL, params=asos_params),
-            client.get(OPEN_METEO_URL, params=om_params),
+            _get_with_retry(client, IEM_ASOS_URL, params=asos_params),
+            _get_with_retry(client, OPEN_METEO_URL, params=om_params),
         )
     asos_resp.raise_for_status()
     om_resp.raise_for_status()
@@ -778,5 +813,17 @@ async def fetch_historical_training_samples(
         )
         realized_deltas.append(target_obs["tmpf"] - live_obs["tmpf"])
         nbm_means.append(hrrr_targ["nbm_temp"])
+
+    if cache_ttl_seconds > 0 and snapshots:
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            cache_payload = {
+                "snapshots": [s.model_dump(mode="json") for s in snapshots],
+                "realized_deltas": realized_deltas,
+                "nbm_means": nbm_means,
+            }
+            cache_file.write_text(json.dumps(cache_payload), encoding="utf-8")
+        except Exception:
+            pass
 
     return snapshots, realized_deltas, nbm_means
