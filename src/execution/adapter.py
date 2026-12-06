@@ -450,6 +450,7 @@ class KalshiAdapter(ExchangeAdapter):
             "count": f"{order.quantity:.2f}",
             "price": f"{order.limit_price:.4f}",
             "time_in_force": tif_map[order.order_type],
+            "self_trade_prevention_type": "taker_at_cross",
         }
 
     @staticmethod
