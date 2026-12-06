@@ -633,6 +633,24 @@ class KalshiAdapter(ExchangeAdapter):
         cents = float(resp.json().get("balance", 0))
         return cents / 100.0
 
+    async def fetch_positions(self, event_id: str | None = None) -> dict[str, int]:
+        """Fetch current open contract counts per market_id via signed GET /portfolio/positions."""
+        headers = self.sign_request("GET", "/portfolio/positions")
+        params: dict[str, str] = {"limit": "100"}
+        if event_id:
+            params["event_ticker"] = event_id
+        client = self._get_client()
+        resp = await client.get("/portfolio/positions", params=params, headers=headers)
+        resp.raise_for_status()
+        out: dict[str, int] = {}
+        for pos in resp.json().get("market_positions", []) or []:
+            ticker = str(pos.get("ticker", ""))
+            raw_qty = pos.get("position_fp") if pos.get("position_fp") is not None else pos.get("position", 0)
+            qty = abs(int(round(float(raw_qty or 0))))
+            if ticker and qty > 0:
+                out[ticker] = qty
+        return out
+
     async def submit_order(self, order: OrderRequest) -> OrderFill:
         payload = self.build_kalshi_order_payload(order)
         if self.dry_run:

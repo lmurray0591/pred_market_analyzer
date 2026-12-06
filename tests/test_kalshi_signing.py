@@ -131,3 +131,49 @@ async def test_kalshi_live_submit_balance_and_cancel_with_mock_transport() -> No
     assert await adapter.cancel_order("kalshi-live-ord-1") is True
     assert all("kalshi-access-signature" in hdrs for _, _, hdrs in seen_requests)
     await client.aclose()
+
+
+def test_max_net_edge_and_seed_existing_positions() -> None:
+    import numpy as np
+
+    from src.execution.edge import EdgeCalculator, KalshiFeeModel
+    from src.execution.risk import RiskManager
+    from src.models.ensemble import LogOddsEnsemble
+    from src.schemas import OrderbookLevel, OrderbookSnapshot, RiskLimits
+
+    limits = RiskLimits(
+        max_lots_per_trade=2,
+        max_lots_per_rung=2,
+        max_lots_per_event=4,
+        min_net_edge=0.12,
+        max_net_edge=0.45,
+    )
+    calc = EdgeCalculator(fee_model=KalshiFeeModel(), risk_limits=limits)
+    snap = OrderbookSnapshot(
+        market_id="MKT-T60",
+        event_id="EV-1",
+        threshold=60.0,
+        bids=[OrderbookLevel(price=0.14, size=10)],
+        asks=[OrderbookLevel(price=0.16, size=10)],
+    )
+    # 0.93 - 0.16 - fee (~0.01) = ~0.76 > max_net_edge=0.45 -> rejected as suspicious
+    assert calc.evaluate_rung(snap, model_prob=0.93) is None
+
+    # 0.40 - 0.16 - fee (~0.01) = ~0.23 in [0.12, 0.45] -> accepted
+    sig = calc.evaluate_rung(snap, model_prob=0.40)
+    assert sig is not None
+
+    rm = RiskManager(limits=limits)
+    rm.seed_existing_positions("EV-1", {"MKT-T60": 2})
+    res = rm.check_and_size(sig)
+    assert res.approved is False
+    assert "Per-rung lot cap reached" in (res.reason or "")
+
+    # Temperature calibration softens weights (sum <= original sum)
+    ens = LogOddsEnsemble(weights={"a": 0.9, "b": 0.8})
+    rng = np.random.default_rng(7)
+    deltas = [-1.0, 0.0, 1.0]
+    y = rng.choice([-2.0, -0.5, 0.5, 2.0], size=40)
+    surv = np.tile(np.array([0.85, 0.55, 0.25]), (40, 1))
+    cal = ens.calibrate_temperature({"a": surv, "b": surv}, deltas=deltas, realized_deltas=y)
+    assert sum(cal.weights.values()) <= sum(ens.weights.values()) + 1e-9

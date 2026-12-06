@@ -149,7 +149,11 @@ class EdgeCalculator:
             fee = self.fee_model.fee_per_contract(ask, OrderSide.BUY_YES)
             gross_edge = model_prob - ask
             net_edge = gross_edge - fee
-            if net_edge >= self.risk_limits.min_net_edge - 1e-12:
+            if (
+                self.risk_limits.min_net_edge - 1e-12
+                <= net_edge
+                <= self.risk_limits.max_net_edge + 1e-12
+            ):
                 candidates.append(
                     EdgeSignal(
                         event_id=snapshot.event_id,
@@ -178,7 +182,11 @@ class EdgeCalculator:
             fee = self.fee_model.fee_per_contract(bid, OrderSide.SELL_YES)
             gross_edge = bid - model_prob
             net_edge = gross_edge - fee
-            if net_edge >= self.risk_limits.min_net_edge - 1e-12:
+            if (
+                self.risk_limits.min_net_edge - 1e-12
+                <= net_edge
+                <= self.risk_limits.max_net_edge + 1e-12
+            ):
                 candidates.append(
                     EdgeSignal(
                         event_id=snapshot.event_id,

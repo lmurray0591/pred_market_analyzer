@@ -213,6 +213,37 @@ class LogOddsEnsemble:
             best_weights = {name: 1.0 / len(names) for name in names}
         return cls(weights=best_weights, eps=eps)
 
+    def calibrate_temperature(
+        self,
+        component_survivals: Mapping[str, np.ndarray],
+        deltas: Sequence[float] | np.ndarray,
+        realized_deltas: np.ndarray,
+        min_temp: float = 1.0,
+        max_temp: float = 2.5,
+    ) -> LogOddsEnsemble:
+        """Fit a scalar temperature T >= 1.0 on validation data to soften tail overconfidence."""
+        from scipy.optimize import minimize_scalar
+
+        component_pmfs = {
+            name: survival_to_pmf(arr, enforce_monotone=True)
+            for name, arr in component_survivals.items()
+        }
+        deltas_arr = np.asarray(deltas, dtype=np.float64)
+        y_arr = np.asarray(realized_deltas, dtype=np.float64)
+
+        def _nll(temp: float) -> float:
+            scaled = {k: v / temp for k, v in self.weights.items()}
+            ens = LogOddsEnsemble(weights=scaled, eps=self.eps)
+            pmf = ens.blend_pmfs(component_pmfs)
+            return multiclass_log_loss(pmf, deltas_arr, y_arr, eps=self.eps)
+
+        res = minimize_scalar(_nll, bounds=(min_temp, max_temp), method="bounded")
+        best_t = float(res.x) if res.success else min_temp
+        return LogOddsEnsemble(
+            weights={k: v / best_t for k, v in self.weights.items()},
+            eps=self.eps,
+        )
+
 
 def brier_score(
     survival_probs: np.ndarray,

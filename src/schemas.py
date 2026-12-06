@@ -300,6 +300,12 @@ class RiskLimits(BaseModel):
         le=0.50,
         description="Minimum required net edge after taker fees (default 10%).",
     )
+    max_net_edge: float = Field(
+        default=1.0,
+        gt=0.0,
+        le=1.0,
+        description="Maximum allowed net edge; rejects suspicious stale-data outliers.",
+    )
     max_spread: float = Field(
         default=0.25, gt=0.0, le=1.0, description="Reject quotes wider than this spread."
     )

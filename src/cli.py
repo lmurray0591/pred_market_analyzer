@@ -86,6 +86,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Minimum required net edge after taker fees (default: 0.10 = 10%%).",
     )
     parser.add_argument(
+        "--max-net-edge",
+        type=float,
+        default=None,
+        help="Maximum allowed net edge sanity cap (defaults to 0.45 for live-snipe, 1.0 otherwise).",
+    )
+    parser.add_argument(
         "--min-price",
         type=float,
         default=None,
@@ -648,6 +654,10 @@ async def run_live_snipe(
                 deltas=live_deltas,
                 realized_deltas=y_hist[split:],
                 objective="crps",
+            ).calibrate_temperature(
+                {"ladder": val_surv_l, "nn": val_surv_n, "benchmark": val_surv_b},
+                deltas=live_deltas,
+                realized_deltas=y_hist[split:],
             )
             dist_ladder = ladder_model.predict_distribution(
                 feat_vec, event_id=event_id, reference_value=ref_val
@@ -665,6 +675,12 @@ async def run_live_snipe(
         print(f"Event: {event_id} | Station: {station.station_id} | Base URL: {credentials.base_url}")
 
         sniper = OpeningQuoteSniper(adapter=adapter, config=config)
+        if not config.is_dry_run:
+            existing_pos = await adapter.fetch_positions(event_id=event_id)
+            if existing_pos:
+                sniper.risk_manager.seed_existing_positions(event_id, existing_pos)
+                print(f"Existing Kalshi Positions ({event_id}): {existing_pos}")
+
         sniper.precache_forecast(
             event_id=event_id,
             rungs=rungs,
@@ -705,6 +721,9 @@ def main() -> None:
     max_exec_price = (
         args.max_price if args.max_price is not None else (0.90 if args.command == "live-snipe" else 0.98)
     )
+    max_edge_cap = (
+        args.max_net_edge if args.max_net_edge is not None else (0.45 if args.command == "live-snipe" else 1.0)
+    )
     limits = RiskLimits(
         max_lots_per_trade=args.max_lots,
         max_lots_per_rung=args.max_lots,
@@ -712,6 +731,7 @@ def main() -> None:
         max_notional_per_event_usd=args.max_notional_per_event,
         daily_max_loss_usd=args.daily_max_loss,
         min_net_edge=args.min_net_edge,
+        max_net_edge=max_edge_cap,
         min_executable_price=min_exec_price,
         max_executable_price=max_exec_price,
         snipe_window_seconds=snipe_window,

@@ -211,3 +211,11 @@ class RiskManager:
 
     def event_exposure_notional_usd(self, event_id: str) -> float:
         return self._event_notional_usd[event_id]
+
+    def seed_existing_positions(self, event_id: str, positions_by_market: dict[str, int]) -> None:
+        """Seed pre-existing exchange positions so repeated runs do not stack above lot caps."""
+        for market_id, qty in positions_by_market.items():
+            if qty <= 0:
+                continue
+            self._rung_lots[(event_id, market_id)] += int(qty)
+            self._event_lots[event_id] += int(qty)

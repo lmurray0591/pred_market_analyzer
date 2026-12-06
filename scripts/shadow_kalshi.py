@@ -136,6 +136,10 @@ async def record_series_snapshot(
             deltas=live_deltas,
             realized_deltas=y_hist[split:],
             objective="crps",
+        ).calibrate_temperature(
+            {"ladder": val_surv_l, "nn": val_surv_n, "benchmark": val_surv_b},
+            deltas=live_deltas,
+            realized_deltas=y_hist[split:],
         )
         dist_ladder = ladder_model.predict_distribution(
             feat_vec, event_id=event_id, reference_value=ref_val
@@ -212,6 +216,7 @@ async def cmd_record(
     history_days: int = 60,
     min_price: float = 0.10,
     max_price: float = 0.90,
+    max_net_edge: float = 0.45,
     allow_duplicates: bool = False,
 ) -> None:
     """Record live NOAA + Kalshi orderbook snapshots and paper signals to JSONL."""
@@ -220,6 +225,7 @@ async def cmd_record(
         max_lots_per_rung=max_lots,
         max_lots_per_event=max(max_lots * 5, 500),
         min_net_edge=min_net_edge,
+        max_net_edge=max_net_edge,
         min_executable_price=min_price,
         max_executable_price=max_price,
     )
