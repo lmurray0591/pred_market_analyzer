@@ -50,6 +50,7 @@ data/processed/
 *.ubj
 shadow_records.jsonl
 shadow_report.txt
+live_trades.jsonl
 
 # OS / IDE
 .DS_Store

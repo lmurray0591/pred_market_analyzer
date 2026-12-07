@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import logging
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import numpy as np
 
@@ -24,6 +25,7 @@ from src.data.live_feeds import (
 from src.execution.adapter import KalshiAdapter, KalshiCredentials, PaperExchangeAdapter
 from src.execution.edge import EdgeCalculator, KalshiFeeModel
 from src.execution.sniper import OpeningQuoteSniper
+from src.execution.trade_log import append_trade_fills
 from src.models.base import DEFAULT_DELTAS
 from src.models.benchmark_feed import GaussianBenchmarkAdapter, NBMStationBulletinParser
 from src.models.ensemble import DEFAULT_ENSEMBLE_WEIGHTS, LogOddsEnsemble, evaluate_calibration
@@ -95,13 +97,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--min-price",
         type=float,
         default=None,
-        help="Minimum executable YES price (defaults to 0.25 for live-snipe, 0.02 otherwise).",
+        help="Minimum executable YES price (defaults to 0.35 for live-snipe, 0.02 otherwise).",
     )
     parser.add_argument(
         "--max-price",
         type=float,
         default=None,
-        help="Maximum executable YES price (defaults to 0.75 for live-snipe, 0.98 otherwise).",
+        help="Maximum executable YES price (defaults to 0.65 for live-snipe, 0.98 otherwise).",
     )
     parser.add_argument(
         "--market-prior-weight",
@@ -706,6 +708,15 @@ async def run_live_snipe(
                 f"  [{tag}] {fill.market_id} | {fill.side.value:8s} | qty={fill.filled_quantity:3d} "
                 f"@ {fill.average_price:.2f} | fee=${fill.fee_usd:.2f} | status={fill.status.value}"
             )
+        if not config.is_dry_run and summary.fills:
+            logged = append_trade_fills(
+                Path("live_trades.jsonl"),
+                event_id=event_id,
+                station_id=station.station_id,
+                fills=summary.fills,
+            )
+            if logged:
+                print(f"Logged {logged} live fill(s) to live_trades.jsonl")
     finally:
         await adapter.disconnect()
 
@@ -722,10 +733,10 @@ def main() -> None:
     snipe_window = args.snipe_window if is_kalshi_live_cmd else 900.0
     max_event_lots = max(args.max_lots * 5, 500) if args.max_lots >= 100 else max(args.max_lots * 2, args.max_lots)
     min_exec_price = (
-        args.min_price if args.min_price is not None else (0.25 if args.command == "live-snipe" else 0.02)
+        args.min_price if args.min_price is not None else (0.35 if args.command == "live-snipe" else 0.02)
     )
     max_exec_price = (
-        args.max_price if args.max_price is not None else (0.75 if args.command == "live-snipe" else 0.98)
+        args.max_price if args.max_price is not None else (0.65 if args.command == "live-snipe" else 0.98)
     )
     max_edge_cap = (
         args.max_net_edge if args.max_net_edge is not None else (0.45 if args.command == "live-snipe" else 1.0)
