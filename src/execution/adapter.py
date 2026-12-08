@@ -215,6 +215,34 @@ class PaperExchangeAdapter(ExchangeAdapter):
             return fill
 
         if matched_qty == 0:
+            if order.order_type == OrderType.LIMIT:
+                if order.side == OrderSide.BUY_YES:
+                    new_bids = [*book.bids, OrderbookLevel(price=order.limit_price, size=order.quantity)]
+                    self._books[order.market_id] = book.model_copy(
+                        update={"bids": new_bids, "sequence": book.sequence + 1}
+                    )
+                else:
+                    new_asks = [*book.asks, OrderbookLevel(price=order.limit_price, size=order.quantity)]
+                    self._books[order.market_id] = book.model_copy(
+                        update={"asks": new_asks, "sequence": book.sequence + 1}
+                    )
+                fill = OrderFill(
+                    order_id=order_id,
+                    client_order_id=order.client_order_id,
+                    event_id=order.event_id,
+                    market_id=order.market_id,
+                    threshold=order.threshold,
+                    side=order.side,
+                    status=OrderStatus.RESTING,
+                    filled_quantity=0,
+                    resting_quantity=order.quantity,
+                    average_price=order.limit_price,
+                    fee_usd=0.0,
+                    is_dry_run=True,
+                )
+                self._fills.append(fill)
+                return fill
+
             fill = OrderFill(
                 order_id=order_id,
                 client_order_id=order.client_order_id,
@@ -233,13 +261,24 @@ class PaperExchangeAdapter(ExchangeAdapter):
             return fill
 
         # Update residual depth on the consumed side of the book
+        resting_qty = remaining if order.order_type == OrderType.LIMIT and remaining > 0 else 0
         if order.side == OrderSide.BUY_YES:
+            new_bids = (
+                [*book.bids, OrderbookLevel(price=order.limit_price, size=resting_qty)]
+                if resting_qty > 0
+                else book.bids
+            )
             self._books[order.market_id] = book.model_copy(
-                update={"asks": updated_levels, "sequence": book.sequence + 1}
+                update={"asks": updated_levels, "bids": new_bids, "sequence": book.sequence + 1}
             )
         else:
+            new_asks = (
+                [*book.asks, OrderbookLevel(price=order.limit_price, size=resting_qty)]
+                if resting_qty > 0
+                else book.asks
+            )
             self._books[order.market_id] = book.model_copy(
-                update={"bids": updated_levels, "sequence": book.sequence + 1}
+                update={"bids": updated_levels, "asks": new_asks, "sequence": book.sequence + 1}
             )
 
         avg_price = matched_notional / matched_qty
@@ -251,8 +290,9 @@ class PaperExchangeAdapter(ExchangeAdapter):
             market_id=order.market_id,
             threshold=order.threshold,
             side=order.side,
-            status=OrderStatus.DRY_RUN_FILLED,
+            status=OrderStatus.PARTIAL if resting_qty > 0 else OrderStatus.DRY_RUN_FILLED,
             filled_quantity=matched_qty,
+            resting_quantity=resting_qty,
             average_price=avg_price,
             fee_usd=fee_usd,
             is_dry_run=True,
@@ -663,9 +703,46 @@ class KalshiAdapter(ExchangeAdapter):
                 out[ticker] = qty
         return out
 
+    async def fetch_resting_orders(self, event_id: str | None = None) -> dict[str, int]:
+        """Fetch resting open contract counts per market_id via signed GET /portfolio/orders."""
+        headers = self.sign_request("GET", "/portfolio/orders")
+        params: dict[str, str] = {"status": "resting", "limit": "100"}
+        if event_id:
+            params["event_ticker"] = event_id
+        resp = await self._get_with_retry("/portfolio/orders", params=params, headers=headers)
+        resp.raise_for_status()
+        out: dict[str, int] = {}
+        for ord_item in resp.json().get("orders", []) or []:
+            ticker = str(ord_item.get("ticker", ""))
+            rem_raw = (
+                ord_item.get("remaining_count_fp")
+                if ord_item.get("remaining_count_fp") is not None
+                else ord_item.get("remaining_count", ord_item.get("count", 0))
+            )
+            qty = abs(int(round(float(rem_raw or 0))))
+            if ticker and qty > 0:
+                out[ticker] = out.get(ticker, 0) + qty
+        return out
+
     async def submit_order(self, order: OrderRequest) -> OrderFill:
         payload = self.build_kalshi_order_payload(order)
         if self.dry_run:
+            if order.order_type == OrderType.LIMIT:
+                logger.info("[DRY-RUN][Kalshi] Simulated resting maker order: %s", payload)
+                return OrderFill(
+                    order_id=f"kalshi-dry-{uuid.uuid4().hex[:10]}",
+                    client_order_id=order.client_order_id,
+                    event_id=order.event_id,
+                    market_id=order.market_id,
+                    threshold=order.threshold,
+                    side=order.side,
+                    status=OrderStatus.RESTING,
+                    filled_quantity=0,
+                    resting_quantity=order.quantity,
+                    average_price=order.limit_price,
+                    fee_usd=0.0,
+                    is_dry_run=True,
+                )
             fee_usd = self.fee_model.total_fee_usd(order.limit_price, order.quantity, order.side)
             logger.info("[DRY-RUN][Kalshi] Simulated order payload: %s", payload)
             return OrderFill(
@@ -695,11 +772,27 @@ class KalshiAdapter(ExchangeAdapter):
         body = resp.json()
         data = body.get("order", body)
 
-        fill_count = int(float(data.get("fill_count") or 0))
+        fill_count = int(round(float(data.get("fill_count") or 0)))
+        raw_status = str(data.get("status") or "").lower()
+        rem_raw = data.get("remaining_count")
+        resting_qty = (
+            int(round(float(rem_raw)))
+            if rem_raw is not None
+            else (
+                max(0, order.quantity - fill_count)
+                if order.order_type == OrderType.LIMIT
+                and raw_status not in {"canceled", "cancelled", "rejected"}
+                else 0
+            )
+        )
         if fill_count >= order.quantity:
             status = OrderStatus.FILLED
+            resting_qty = 0
         elif fill_count > 0:
             status = OrderStatus.PARTIAL
+        elif resting_qty > 0 or raw_status == "resting":
+            status = OrderStatus.RESTING
+            resting_qty = max(resting_qty, order.quantity - fill_count)
         else:
             status = OrderStatus.CANCELLED
 
@@ -722,6 +815,7 @@ class KalshiAdapter(ExchangeAdapter):
             side=order.side,
             status=status,
             filled_quantity=fill_count,
+            resting_quantity=resting_qty,
             average_price=round(min(max(avg_price, 0.0), 1.0), 4),
             fee_usd=round(fee_usd, 4),
             is_dry_run=False,

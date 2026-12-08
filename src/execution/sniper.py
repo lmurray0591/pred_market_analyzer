@@ -20,12 +20,15 @@ from src.models.benchmark_feed import BenchmarkDistributionAdapter
 from src.models.ensemble import LogOddsEnsemble
 from src.schemas import (
     EdgeSignal,
+    ExecutionStyle,
     ForecastDistribution,
     MarketImpliedCDF,
     MarketRung,
     OrderbookSnapshot,
     OrderFill,
     OrderRequest,
+    OrderStatus,
+    OrderType,
     SniperConfig,
 )
 
@@ -257,7 +260,16 @@ class OpeningQuoteSniper:
             self._decisions.append(decision)
             return decision
 
-        signal = self.edge_calculator.evaluate_rung(snapshot, model_prob)
+        style = self.config.execution_style
+        if style == ExecutionStyle.TAKER:
+            signal = self.edge_calculator.evaluate_rung(snapshot, model_prob)
+        elif style == ExecutionStyle.MAKER:
+            signal = self.edge_calculator.evaluate_maker_rung(snapshot, model_prob)
+        else:
+            signal = self.edge_calculator.evaluate_rung(snapshot, model_prob)
+            if signal is None:
+                signal = self.edge_calculator.evaluate_maker_rung(snapshot, model_prob)
+
         if signal is None:
             decision = SniperDecision(
                 event_id=snapshot.event_id,
@@ -291,15 +303,17 @@ class OpeningQuoteSniper:
                 self._decisions.append(decision)
                 return decision
 
+            eff_order_type = OrderType.LIMIT if signal.is_maker else self.config.order_type
+            cid_prefix = "make" if signal.is_maker else "snipe"
             order = OrderRequest(
-                client_order_id=f"snipe-{uuid.uuid4().hex[:12]}",
+                client_order_id=f"{cid_prefix}-{uuid.uuid4().hex[:12]}",
                 event_id=signal.event_id,
                 market_id=signal.market_id,
                 threshold=signal.threshold,
                 side=signal.side,
                 limit_price=signal.executable_price,
                 quantity=risk_res.approved_quantity,
-                order_type=self.config.order_type,
+                order_type=eff_order_type,
                 expected_net_edge=signal.net_edge,
                 model_prob=signal.model_prob,
                 timestamp=now,
@@ -308,13 +322,16 @@ class OpeningQuoteSniper:
             self.risk_manager.record_fill(fill)
             self._fills.append(fill)
 
+            verb = "Quoted" if fill.status == OrderStatus.RESTING else "Sniped"
             logger.info(
-                "[%s] Sniped %s (%s >= %.2f): qty=%d @ %.2f | model=%.3f | net_edge=+%.3f | fee=$%.2f",
+                "[%s] %s %s (%s >= %.2f): filled=%d resting=%d @ %.2f | model=%.3f | net_edge=+%.3f | fee=$%.2f",
                 "DRY-RUN" if fill.is_dry_run else "LIVE",
+                verb,
                 fill.market_id,
                 fill.side.value,
                 fill.threshold,
                 fill.filled_quantity,
+                fill.resting_quantity,
                 fill.average_price,
                 signal.model_prob,
                 signal.net_edge,
@@ -344,7 +361,7 @@ class OpeningQuoteSniper:
         event_id: str,
         timeout_seconds: float | None = None,
     ) -> SniperRunSummary:
-        """Subscribe to WebSocket quotes for a pre-cached event and snipe mispriced rungs."""
+        """Subscribe to WebSocket quotes for a pre-cached event and snipe/quote mispriced rungs."""
         cached = self._forecast_cache.get(event_id)
         if cached is None:
             raise RuntimeError(
@@ -370,6 +387,21 @@ class OpeningQuoteSniper:
         await self.adapter.connect()
         try:
             final_cdf = await ws_client.listen(timeout_seconds=timeout_seconds)
+            run_fills = self._fills[start_fills_idx:]
+            resting = [f for f in run_fills if f.resting_quantity > 0]
+            if resting and self.config.maker_ttl_seconds > 0.0:
+                logger.info(
+                    "Waiting %.1fs maker TTL before auto-cancelling %d resting order(s)...",
+                    self.config.maker_ttl_seconds,
+                    len(resting),
+                )
+                await asyncio.sleep(self.config.maker_ttl_seconds)
+                for rf in resting:
+                    try:
+                        await self.adapter.cancel_order(rf.order_id)
+                        logger.info("Auto-cancelled expired maker order %s (%s)", rf.order_id, rf.market_id)
+                    except Exception as exc:
+                        logger.warning("Maker TTL cancel skipped for %s: %s", rf.order_id, exc)
         finally:
             await self.adapter.disconnect()
 

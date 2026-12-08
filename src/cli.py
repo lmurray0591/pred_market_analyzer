@@ -34,6 +34,7 @@ from src.models.nn_model import LadderMLPModel
 from src.schemas import (
     LIVE_TRADING_CONFIRMATION_PHRASE,
     ExchangeName,
+    ExecutionStyle,
     ForecastDistribution,
     MarketRung,
     OrderbookSnapshot,
@@ -177,6 +178,24 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="In live-dry-run, forecast purely from live NOAA NBM + HRRR without demo XGB/MLP.",
+    )
+    parser.add_argument(
+        "--execution-style",
+        choices=["taker", "maker", "hybrid"],
+        default="taker",
+        help="Execution mode: taker (IOC cross), maker (passive GTC limit), or hybrid (taker then maker).",
+    )
+    parser.add_argument(
+        "--maker-ttl",
+        type=float,
+        default=0.0,
+        help="Auto-cancel unfilled resting maker quotes after N seconds (0 keeps resting).",
+    )
+    parser.add_argument(
+        "--cancel-resting",
+        action="store_true",
+        default=False,
+        help="Cancel pre-existing resting orders on the target event before quoting.",
     )
     return parser
 
@@ -557,6 +576,7 @@ async def run_live_snipe(
     history_days: int,
     credentials: KalshiCredentials,
     config: SniperConfig,
+    cancel_resting: bool = False,
 ) -> None:
     """Run OpeningQuoteSniper against Kalshi (DRY-RUN by default, or LIVE with RSA signing)."""
     config.validate_live_authorization(has_credentials=credentials.is_configured)
@@ -603,7 +623,7 @@ async def run_live_snipe(
         feat_vec = builder.transform_one(feature_snap)
         feat_dict = builder.to_feature_dict(feature_snap)
 
-        ref_val = float(round(feature_snap.live.actual_value))
+        ref_val = round(float(feature_snap.live.actual_value), 2)
         live_deltas = [round(r.threshold - ref_val, 4) for r in rungs]
 
         dist_nbm = nbm_adapter.to_distribution(
@@ -679,11 +699,22 @@ async def run_live_snipe(
             mode_label = f"{history_days}D HISTORICAL NOAA/METAR XGB+MLP+NBM"
 
         mode_tag = "DRY-RUN" if config.is_dry_run else "LIVE REAL MONEY"
-        print(f"=== Kalshi Sniper ({mode_tag} | {mode_label}) ===")
+        print(
+            f"=== Kalshi Sniper ({mode_tag} | {config.execution_style.value.upper()} | {mode_label}) ==="
+        )
         print(f"Event: {event_id} | Station: {station.station_id} | Base URL: {credentials.base_url}")
 
         sniper = OpeningQuoteSniper(adapter=adapter, config=config)
         if not config.is_dry_run:
+            if cancel_resting:
+                cancelled = await adapter.cancel_all(event_id=event_id)
+                if cancelled:
+                    print(f"Cancelled {cancelled} pre-existing resting order(s) on {event_id}")
+            else:
+                resting_ord = await adapter.fetch_resting_orders(event_id=event_id)
+                if resting_ord:
+                    sniper.risk_manager.seed_existing_positions(event_id, resting_ord)
+                    print(f"Existing Resting Orders ({event_id}): {resting_ord}")
             existing_pos = await adapter.fetch_positions(event_id=event_id)
             if existing_pos:
                 sniper.risk_manager.seed_existing_positions(event_id, existing_pos)
@@ -699,13 +730,14 @@ async def run_live_snipe(
 
         print(
             f"Quotes processed: {summary.updates_processed} | "
-            f"Fills: {len(summary.fills)} | "
+            f"Orders: {len(summary.fills)} | "
             f"Kill switch: {summary.kill_switch_triggered}"
         )
         for fill in summary.fills:
             tag = "PAPER" if fill.is_dry_run else "LIVE"
+            rest_note = f" (resting={fill.resting_quantity})" if fill.resting_quantity > 0 else ""
             print(
-                f"  [{tag}] {fill.market_id} | {fill.side.value:8s} | qty={fill.filled_quantity:3d} "
+                f"  [{tag}] {fill.market_id} | {fill.side.value:8s} | qty={fill.filled_quantity:3d}{rest_note} "
                 f"@ {fill.average_price:.2f} | fee=${fill.fee_usd:.2f} | status={fill.status.value}"
             )
         if not config.is_dry_run and summary.fills:
@@ -770,6 +802,8 @@ def main() -> None:
         mode=mode,
         confirm_live_trading=(args.confirm_live_trading == LIVE_TRADING_CONFIRMATION_PHRASE),
         live_confirmation_phrase=args.confirm_live_trading,
+        execution_style=ExecutionStyle(args.execution_style),
+        maker_ttl_seconds=args.maker_ttl,
         risk_limits=limits,
     )
 
@@ -803,6 +837,7 @@ def main() -> None:
                 history_days=args.history_days,
                 credentials=creds,
                 config=config,
+                cancel_resting=args.cancel_resting,
             )
         )
 

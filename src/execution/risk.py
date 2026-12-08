@@ -191,17 +191,18 @@ class RiskManager:
         return RiskCheckResult(approved=True, approved_quantity=int(qty))
 
     def record_fill(self, fill: OrderFill) -> None:
-        """Update live per-rung and per-event exposure ledgers after an executed fill."""
-        if fill.filled_quantity <= 0:
+        """Update live per-rung and per-event exposure ledgers after a fill or resting quote."""
+        committed_qty = fill.filled_quantity + fill.resting_quantity
+        if committed_qty <= 0:
             return
         rung_key = (fill.event_id, fill.market_id)
-        self._rung_lots[rung_key] += fill.filled_quantity
-        self._event_lots[fill.event_id] += fill.filled_quantity
+        self._rung_lots[rung_key] += committed_qty
+        self._event_lots[fill.event_id] += committed_qty
 
         unit_cost = (
             fill.average_price if fill.side == OrderSide.BUY_YES else (1.0 - fill.average_price)
         )
-        self._event_notional_usd[fill.event_id] += unit_cost * fill.filled_quantity + fill.fee_usd
+        self._event_notional_usd[fill.event_id] += unit_cost * committed_qty + fill.fee_usd
 
     def rung_exposure_lots(self, event_id: str, market_id: str) -> int:
         return self._rung_lots[(event_id, market_id)]

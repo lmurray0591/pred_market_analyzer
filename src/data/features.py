@@ -156,7 +156,14 @@ class DisagreementFeatureBuilder:
         hour_angle = 2.0 * math.pi * hour_frac / 24.0
         doy = t.timetuple().tm_yday
         doy_angle = 2.0 * math.pi * doy / 365.25
-        is_daytime = 1.0 if 7.0 <= hour_frac <= 19.0 else 0.0
+        if "solar_flux" in base.covariates or "solar_flux" in live.covariates:
+            max_solar = max(
+                float(base.covariates.get("solar_flux", 0.0)),
+                float(live.covariates.get("solar_flux", 0.0)),
+            )
+            is_daytime = 1.0 if max_solar > 0.005 else 0.0
+        else:
+            is_daytime = 1.0 if 7.0 <= hour_frac <= 19.0 else 0.0
 
         features: list[float] = [
             live.actual_value,

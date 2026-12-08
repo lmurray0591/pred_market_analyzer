@@ -413,9 +413,13 @@ class OpenMeteoNOAAModelClient:
             "dew_point_2m_ncep_hrrr_conus", curr_idx, default=hrrr_curr_temp - 10.0
         )
         wind_kt = _get_series_val("wind_speed_10m_ncep_hrrr_conus", curr_idx, 0.0)
-        # Normalize shortwave radiation (W/m^2) into [0, 1] solar_flux scale matching METAR parser
+        has_sw = isinstance(hourly.get("shortwave_radiation_ncep_hrrr_conus"), list)
         solar_wm2 = _get_series_val("shortwave_radiation_ncep_hrrr_conus", curr_idx, 0.0)
-        solar_flux = min(1.0, max(0.0, solar_wm2 / 900.0)) if solar_wm2 > 0 else max(0.0, 1.0 - cloud_frac)
+        solar_flux = (
+            min(1.0, max(0.0, solar_wm2 / 900.0))
+            if has_sw
+            else max(0.0, 1.0 - cloud_frac)
+        )
 
         baseline = BaselineForecast(
             source="noaa_hrrr_conus",
@@ -581,6 +585,11 @@ class PublicNOAAWeatherFeed(DataFeed):
             nbm_mean = hrrr_baseline.target_value_forecast
             nbm_std = 1.6
 
+        if hrrr_baseline.covariates.get("solar_flux", 0.0) <= 0.005:
+            live_covs = dict(live_reading.covariates)
+            live_covs["solar_flux"] = 0.0
+            live_reading = live_reading.model_copy(update={"covariates": live_covs})
+
         snapshot = FeatureSnapshot(
             event_id=event_id,
             station_id=station.station_id,
@@ -644,7 +653,7 @@ async def fetch_historical_training_samples(
     """
     station = resolve_station(station_id)
     cache_dir = Path.home() / ".cache" / "pred_market_analyzer"
-    cache_file = cache_dir / f"hist_{station.station_id}_{days}d.json"
+    cache_file = cache_dir / f"hist_v2_{station.station_id}_{days}d.json"
     if cache_ttl_seconds > 0 and cache_file.exists():
         age = time.time() - cache_file.stat().st_mtime
         if age < cache_ttl_seconds:
@@ -746,11 +755,7 @@ async def fetch_historical_training_samples(
         ws_raw = hrrr_ws[idx] if idx < len(hrrr_ws) and hrrr_ws[idx] is not None else 0.0
         sw_raw = hrrr_sw[idx] if idx < len(hrrr_sw) and hrrr_sw[idx] is not None else 0.0
         cc_frac = float(cc_raw) * 0.01
-        solar = (
-            min(1.0, max(0.0, float(sw_raw) / 900.0))
-            if float(sw_raw) > 0
-            else max(0.0, 1.0 - cc_frac)
-        )
+        solar = min(1.0, max(0.0, float(sw_raw) / 900.0))
         om_by_hr[dt] = {
             "hrrr_temp": float(t_val),
             "nbm_temp": float(nbm_val),
@@ -778,7 +783,7 @@ async def fetch_historical_training_samples(
             for lag in (3, 2, 1)
             if (open_hr - timedelta(hours=lag)) in obs_clean
         ]
-        is_day = 7 <= target_hr.hour <= 18
+        is_day = hrrr_open["solar_flux"] > 0.005 or hrrr_targ["solar_flux"] > 0.005
         snapshots.append(
             FeatureSnapshot(
                 event_id=f"HIST-{station.station_id}-{target_hr.strftime('%Y%m%d%H')}",

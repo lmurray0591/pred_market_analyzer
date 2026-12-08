@@ -46,11 +46,20 @@ class OrderType(StrEnum):
     FOK = "fok"
 
 
+class ExecutionStyle(StrEnum):
+    """Order execution strategy: cross spread (taker), rest passive quotes (maker), or hybrid."""
+
+    TAKER = "taker"
+    MAKER = "maker"
+    HYBRID = "hybrid"
+
+
 class OrderStatus(StrEnum):
     """Lifecycle status for submitted orders."""
 
     FILLED = "filled"
     PARTIAL = "partial"
+    RESTING = "resting"
     REJECTED = "rejected"
     CANCELLED = "cancelled"
     DRY_RUN_FILLED = "dry_run_filled"
@@ -265,7 +274,7 @@ class ForecastDistribution(BaseModel):
         """Absolute threshold values T_j = reference_value + k_j."""
         return [self.reference_value + k for k in self.deltas]
 
-    def prob_at_or_above(self, threshold: float, tol: float = 1e-6) -> float | None:
+    def prob_at_or_above(self, threshold: float, tol: float = 1e-3) -> float | None:
         """Return P(Y >= threshold) for an absolute rung threshold matching the ladder grid."""
         target_delta = threshold - self.reference_value
         for delta, prob in zip(self.deltas, self.survival_probs, strict=True):
@@ -369,6 +378,7 @@ class EdgeSignal(BaseModel):
     gross_edge: float
     net_edge: float
     available_size: int = Field(..., gt=0)
+    is_maker: bool = Field(default=False)
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
     @property
@@ -415,6 +425,7 @@ class OrderFill(BaseModel):
     side: OrderSide
     status: OrderStatus
     filled_quantity: int = Field(..., ge=0)
+    resting_quantity: int = Field(default=0, ge=0)
     average_price: float = Field(..., ge=0.0, le=1.0)
     fee_usd: float = Field(..., ge=0.0)
     is_dry_run: bool = Field(default=True)
@@ -432,6 +443,13 @@ class SniperConfig(BaseModel):
     confirm_live_trading: bool = Field(default=False)
     live_confirmation_phrase: str = Field(default="")
     order_type: OrderType = Field(default=OrderType.IOC)
+    execution_style: ExecutionStyle = Field(default=ExecutionStyle.TAKER)
+    maker_ttl_seconds: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=3600.0,
+        description="If > 0, cancel unfilled resting maker orders after this many seconds.",
+    )
     precache_lead_seconds: float = Field(default=15.0, ge=0.0, le=600.0)
     risk_limits: RiskLimits = Field(default_factory=RiskLimits)
 
