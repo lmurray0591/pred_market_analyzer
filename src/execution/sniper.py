@@ -246,7 +246,9 @@ class OpeningQuoteSniper:
             self._decisions.append(decision)
             return decision
 
-        model_prob = cached.distribution.prob_at_or_above(snapshot.threshold)
+        model_prob = cached.distribution.market_probs.get(snapshot.market_id)
+        if model_prob is None:
+            model_prob = cached.distribution.prob_at_or_above(snapshot.threshold)
         if model_prob is None:
             decision = SniperDecision(
                 event_id=snapshot.event_id,

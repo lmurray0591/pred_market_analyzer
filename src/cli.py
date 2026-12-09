@@ -16,6 +16,15 @@ from src.backtest.engine import (
     build_synthetic_opening_books,
 )
 from src.data.archive import append_live_forecast_archive
+from src.data.daily_feeds import (
+    build_daily_forecast_distribution,
+    build_daily_forecast_snapshot,
+    fetch_daily_hourly_forecast,
+    fetch_observed_day_extremes,
+    is_daily_series,
+    parse_daily_event_date,
+    resolve_daily_station,
+)
 from src.data.features import DisagreementFeatureBuilder
 from src.data.feeds import SyntheticWeatherGenerator
 from src.data.live_feeds import (
@@ -592,6 +601,162 @@ async def run_live_dry_run(
         )
 
 
+async def run_daily_snipe(
+    series_ticker: str,
+    explicit_event_id: str,
+    polls: int,
+    poll_interval: float,
+    credentials: KalshiCredentials,
+    config: SniperConfig,
+    cancel_resting: bool = False,
+    shared_risk_manager: RiskManager | None = None,
+) -> None:
+    """Run OpeningQuoteSniper against Kalshi Daily High/Low temperature bucket markets."""
+    config.validate_live_authorization(has_credentials=credentials.is_configured)
+    station = resolve_daily_station(series_ticker)
+    adapter = KalshiAdapter(
+        credentials=credentials,
+        dry_run=config.is_dry_run,
+        fee_model=KalshiFeeModel(),
+        poll_interval_seconds=poll_interval,
+        max_polls=max(1, polls),
+    )
+
+    await adapter.connect()
+    try:
+        if explicit_event_id:
+            event_ids = [explicit_event_id]
+        else:
+            event_ids = await adapter.fetch_open_events_for_series(
+                station.series_ticker, include_buckets=True
+            )
+            if not event_ids:
+                logger.info("No open daily events found for %s.", station.series_ticker)
+                return
+
+        rm = shared_risk_manager or RiskManager(limits=config.risk_limits)
+        if not config.is_dry_run and credentials.is_configured:
+            try:
+                bal = await adapter.fetch_balance()
+                rm.set_bankroll(float(bal))
+            except Exception as exc:
+                logger.warning("Balance fetch skipped for %s: %s", station.series_ticker, exc)
+
+        for event_id in event_ids:
+            rungs = await adapter.fetch_event_rungs(event_id, include_buckets=True)
+            if not rungs:
+                continue
+
+            target_date = parse_daily_event_date(event_id) or datetime.now(UTC).date()
+            observed = await fetch_observed_day_extremes(station, target_date)
+            model_extremes, hours_rem = await fetch_daily_hourly_forecast(station, target_date)
+            snap = build_daily_forecast_snapshot(
+                station=station,
+                target_date=target_date,
+                observed=observed,
+                model_extremes_f=model_extremes,
+                hours_remaining=hours_rem,
+            )
+            dist = build_daily_forecast_distribution(
+                event_id=event_id,
+                rungs=rungs,
+                snapshot=snap,
+            )
+
+            obs_ext = (
+                observed.observed_max_f
+                if station.metric == "high"
+                else observed.observed_min_f
+            )
+            obs_str = f"{obs_ext:.1f}°F ({observed.n_obs} obs)" if obs_ext is not None else "n/a"
+            rem_str = (
+                f"{snap.remaining_mean_f:.1f}°F"
+                if snap.remaining_mean_f is not None
+                else "n/a"
+            )
+            mode_label = "DRY-RUN" if config.is_dry_run else "LIVE"
+            print(
+                f"\n=== Daily {station.metric.upper()} Snipe [{mode_label}]: "
+                f"{event_id} ({station.city_name} / {station.station_id}) ==="
+            )
+            print(
+                f"Target: {target_date.isoformat()} | Obs {station.metric}: {obs_str} | "
+                f"Rem forecast: {rem_str} (σ={snap.remaining_sigma_f:.2f}°F, "
+                f"{hours_rem:.1f}h left) | Expected: {snap.expected_final_f:.1f}°F"
+            )
+
+            edge_calc = EdgeCalculator(
+                fee_model=adapter.fee_model,
+                risk_limits=config.risk_limits,
+            )
+            print("Bucket    | Market Ticker                  |   Bid |   Ask | Model | Signal")
+            print("-" * 82)
+            for rung in rungs:
+                book = await adapter.fetch_orderbook(rung.market_id, event_id, rung.threshold)
+                p_mod = dist.market_probs.get(rung.market_id, 0.0)
+                if rung.strike_type == "less":
+                    lbl = f"<{rung.threshold:4.0f}°   "
+                elif rung.strike_type == "between":
+                    cap = rung.cap_threshold if rung.cap_threshold is not None else rung.threshold + 1.0
+                    lbl = f"{rung.threshold:2.0f}-{cap:2.0f}°   "
+                else:
+                    lbl = f">{rung.threshold:4.0f}°   "
+                bid_s = f"{book.best_bid:5.2f}" if book.best_bid is not None else "    -"
+                ask_s = f"{book.best_ask:5.2f}" if book.best_ask is not None else "    -"
+                sig = edge_calc.evaluate_rung(book, p_mod)
+                if sig is None and config.execution_style in {
+                    ExecutionStyle.MAKER,
+                    ExecutionStyle.HYBRID,
+                }:
+                    sig = edge_calc.evaluate_maker_rung(book, p_mod)
+                sig_s = (
+                    f"{'MAKE ' if sig.is_maker else ''}{sig.side.value.upper()} "
+                    f"+{sig.net_edge:.1%} @ {sig.executable_price:.2f}"
+                    if sig is not None
+                    else "-"
+                )
+                print(
+                    f"{lbl} | {rung.market_id:<30s} | {bid_s} | {ask_s} | "
+                    f"{p_mod:5.3f} | {sig_s}"
+                )
+
+            if cancel_resting and not config.is_dry_run:
+                cancelled = await adapter.cancel_all(event_id=event_id)
+                if cancelled:
+                    print(f"Cancelled {cancelled} pre-existing resting order(s) on {event_id}.")
+
+            # Daily markets stay open all day; use now as open_time so snipe_window doesn't block
+            sniper = OpeningQuoteSniper(
+                adapter=adapter,
+                config=config,
+                risk_manager=rm,
+            )
+            sniper.precache_forecast(
+                event_id=event_id,
+                rungs=rungs,
+                open_time=datetime.now(UTC),
+                distribution=dist,
+            )
+            summary = await sniper.run_event(event_id)
+            if summary.fills:
+                if not config.is_dry_run:
+                    append_trade_fills(
+                        Path("live_trades.jsonl"),
+                        event_id=event_id,
+                        station_id=station.station_id,
+                        fills=summary.fills,
+                    )
+                for fill in summary.fills:
+                    tag = "PAPER" if fill.is_dry_run else "LIVE"
+                    print(
+                        f"  [{tag}] {fill.market_id} | {fill.side.value:8s} | "
+                        f"filled={fill.filled_quantity:3d} rest={fill.resting_quantity:3d} "
+                        f"@ {fill.average_price:.2f} | fee=${fill.fee_usd:.2f}"
+                    )
+    finally:
+        await adapter.disconnect()
+
+
 async def run_live_snipe(
     series_or_station: str,
     explicit_event_id: str,
@@ -606,6 +771,18 @@ async def run_live_snipe(
 ) -> None:
     """Run OpeningQuoteSniper against Kalshi (DRY-RUN by default, or LIVE with RSA signing)."""
     config.validate_live_authorization(has_credentials=credentials.is_configured)
+    if is_daily_series(series_or_station):
+        await run_daily_snipe(
+            series_ticker=series_or_station,
+            explicit_event_id=explicit_event_id,
+            polls=polls,
+            poll_interval=poll_interval,
+            credentials=credentials,
+            config=config,
+            cancel_resting=cancel_resting,
+            shared_risk_manager=shared_risk_manager,
+        )
+        return
     station = resolve_station(series_or_station)
     adapter = KalshiAdapter(
         credentials=credentials,
@@ -869,7 +1046,7 @@ async def run_live_daemon(
         in_blackout = minute_of_hour >= 56
 
         for series in series_list:
-            if in_blackout:
+            if in_blackout and not is_daily_series(series):
                 if not daemon_config.is_dry_run:
                     cleanup = KalshiAdapter(credentials=credentials, dry_run=False)
                     await cleanup.connect()

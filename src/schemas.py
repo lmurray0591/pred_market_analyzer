@@ -73,7 +73,15 @@ class MarketRung(BaseModel):
     market_id: str = Field(..., min_length=1, description="Exchange-specific ticker or token ID.")
     event_id: str = Field(..., min_length=1, description="Parent ladder event identifier.")
     exchange: ExchangeName = Field(default=ExchangeName.KALSHI)
-    threshold: float = Field(..., description="Absolute threshold T; pays $1 if outcome >= T.")
+    threshold: float = Field(..., description="Absolute threshold T; pays $1 if outcome >= T (or floor for between / cap for less).")
+    strike_type: str = Field(
+        default="greater",
+        description="Kalshi strike type: 'greater', 'less', or 'between'.",
+    )
+    cap_threshold: float | None = Field(
+        default=None,
+        description="Optional upper strike bound for 'between' or 'less' bucket contracts.",
+    )
     delta_from_spot: float | None = Field(
         default=None,
         description="Optional relative delta k = T - spot_reference at market open.",
@@ -236,6 +244,10 @@ class ForecastDistribution(BaseModel):
     survival_probs: list[float] = Field(..., min_length=1)
     pmf_probs: list[float] = Field(..., min_length=2)
     generated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    market_probs: dict[str, float] = Field(
+        default_factory=dict,
+        description="Optional direct per-market_id YES probabilities (used for between/less bucket markets).",
+    )
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")

@@ -571,8 +571,10 @@ class KalshiAdapter(ExchangeAdapter):
             return resp
         return resp
 
-    async def fetch_open_events_for_series(self, series_ticker: str) -> list[str]:
-        """Discover currently open threshold-ladder event tickers for a Kalshi series."""
+    async def fetch_open_events_for_series(
+        self, series_ticker: str, include_buckets: bool = False
+    ) -> list[str]:
+        """Discover currently open threshold-ladder (or daily bucket) event tickers for a Kalshi series."""
         resp = await self._get_with_retry(
             "/markets",
             params={"series_ticker": series_ticker.upper(), "status": "open", "limit": "100"},
@@ -580,9 +582,19 @@ class KalshiAdapter(ExchangeAdapter):
         resp.raise_for_status()
         markets = resp.json().get("markets", []) or []
 
+        allowed_types = {"greater", "less", "between"} if include_buckets else {"greater"}
         earliest_close_by_event: dict[str, datetime] = {}
         for m in markets:
-            if m.get("strike_type") != "greater" or m.get("floor_strike") is None:
+            stype = m.get("strike_type")
+            if stype not in allowed_types:
+                continue
+            if stype == "greater" and m.get("floor_strike") is None:
+                continue
+            if stype == "less" and m.get("cap_strike") is None:
+                continue
+            if stype == "between" and (
+                m.get("floor_strike") is None or m.get("cap_strike") is None
+            ):
                 continue
             ev = str(m.get("event_ticker", ""))
             if not ev:
@@ -596,8 +608,10 @@ class KalshiAdapter(ExchangeAdapter):
 
         return [ev for ev, _ in sorted(earliest_close_by_event.items(), key=lambda kv: kv[1])]
 
-    async def fetch_event_rungs(self, event_id: str) -> list[MarketRung]:
-        """Fetch all open `greater`-type threshold rungs for `event_id` via public REST v2."""
+    async def fetch_event_rungs(
+        self, event_id: str, include_buckets: bool = False
+    ) -> list[MarketRung]:
+        """Fetch all open threshold (and optionally between/less bucket) rungs for `event_id`."""
         resp = await self._get_with_retry(
             "/markets",
             params={"event_ticker": event_id.upper(), "status": "open", "limit": "100"},
@@ -605,22 +619,41 @@ class KalshiAdapter(ExchangeAdapter):
         resp.raise_for_status()
         markets = resp.json().get("markets", []) or []
 
+        allowed_types = {"greater", "less", "between"} if include_buckets else {"greater"}
         rungs: list[MarketRung] = []
         for m in markets:
-            if m.get("strike_type") != "greater" or m.get("floor_strike") is None:
+            stype = str(m.get("strike_type") or "")
+            if stype not in allowed_types:
                 continue
-            threshold = _normalize_kalshi_threshold(float(m["floor_strike"]))
+            cap_val: float | None = None
+            if stype == "greater":
+                if m.get("floor_strike") is None:
+                    continue
+                threshold = _normalize_kalshi_threshold(float(m["floor_strike"]))
+            elif stype == "less":
+                if m.get("cap_strike") is None:
+                    continue
+                threshold = float(m["cap_strike"])
+                cap_val = threshold
+            else:  # between
+                if m.get("floor_strike") is None or m.get("cap_strike") is None:
+                    continue
+                threshold = float(m["floor_strike"])
+                cap_val = float(m["cap_strike"])
             rungs.append(
                 MarketRung(
                     market_id=str(m["ticker"]),
                     event_id=str(m.get("event_ticker") or event_id),
                     exchange=ExchangeName.KALSHI,
                     threshold=threshold,
+                    strike_type=stype,
+                    cap_threshold=cap_val,
                     open_time=_parse_kalshi_iso_utc(m.get("open_time")),
                     close_time=_parse_kalshi_iso_utc(m.get("close_time")),
                 )
             )
-        rungs.sort(key=lambda r: r.threshold)
+        order_rank = {"less": 0, "between": 1, "greater": 2}
+        rungs.sort(key=lambda r: (r.threshold, order_rank.get(r.strike_type, 1)))
         return rungs
 
     async def fetch_orderbook(
