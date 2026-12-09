@@ -40,7 +40,7 @@ DEFAULT_HTTP_HEADERS = {"User-Agent": "pred-market-analyzer/0.1 (probabilistic-r
 
 
 class WeatherStation(BaseModel):
-    """Metadata mapping an ICAO weather station to its coordinates and Kalshi hourly series."""
+    """Metadata mapping an ICAO weather station (and optional metro index network) to Kalshi."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -49,36 +49,46 @@ class WeatherStation(BaseModel):
     latitude: float = Field(..., ge=-90.0, le=90.0)
     longitude: float = Field(..., ge=-180.0, le=180.0)
     kalshi_hourly_series: str
+    metro_station_ids: tuple[str, ...] = Field(default_factory=tuple)
+
+    @property
+    def index_stations(self) -> tuple[str, ...]:
+        """Return constituent ASOS stations for Kalshi Metro Weather Index (or primary station)."""
+        return self.metro_station_ids if self.metro_station_ids else (self.station_id,)
 
 
 DEFAULT_STATIONS: dict[str, WeatherStation] = {
     "KLAX": WeatherStation(
         station_id="KLAX",
-        name="Coastal Los Angeles (LAX)",
-        latitude=33.9425,
-        longitude=-118.4081,
+        name="Coastal Los Angeles (LAWINDEX 5-Station)",
+        latitude=33.90,
+        longitude=-118.28,
         kalshi_hourly_series="KXTEMPLAXHS",
+        metro_station_ids=("KHHR", "KLAX", "KLGB", "KSMO", "KSNA"),
     ),
     "KNYC": WeatherStation(
         station_id="KNYC",
-        name="New York City (Central Park)",
-        latitude=40.7789,
-        longitude=-73.9692,
+        name="New York City (NYCWINDEX 8-Station)",
+        latitude=40.78,
+        longitude=-73.97,
         kalshi_hourly_series="KXTEMPNYCHS",
+        metro_station_ids=("KCDW", "KEWR", "KFRG", "KHPN", "KISP", "KLGA", "KSMQ", "KTEB"),
     ),
     "KORD": WeatherStation(
         station_id="KORD",
-        name="Chicago Metro Area (O'Hare)",
-        latitude=41.9742,
-        longitude=-87.9073,
+        name="Chicago Metro Area (CHIMETROWINDEX 5-Station)",
+        latitude=41.93,
+        longitude=-88.08,
         kalshi_hourly_series="KXTEMPCHIHS",
+        metro_station_ids=("KARR", "KDPA", "KMDW", "KORD", "KPWK"),
     ),
     "KMIA": WeatherStation(
         station_id="KMIA",
-        name="Miami International (MIA)",
-        latitude=25.7959,
-        longitude=-80.2870,
+        name="Miami Metro (MIAWINDEX 5-Station)",
+        latitude=26.02,
+        longitude=-80.22,
         kalshi_hourly_series="KXTEMPMIAH",
+        metro_station_ids=("KFLL", "KFXE", "KMIA", "KOPF", "KPMP"),
     ),
     "KAUS": WeatherStation(
         station_id="KAUS",
@@ -242,6 +252,106 @@ class AviationWeatherMETARClient:
             )
         return reading
 
+    async def fetch_metro_latest(
+        self,
+        station: WeatherStation,
+        hours: int = 6,
+    ) -> LiveSensorReading:
+        """Fetch and blend live observations across all constituent Kalshi Metro Index stations."""
+        constituents = station.index_stations
+        if len(constituents) <= 1:
+            return await self.fetch_latest(constituents[0], hours=hours)
+
+        ids_csv = ",".join(s.upper() for s in constituents)
+        params = {"ids": ids_csv, "hours": str(hours), "format": "json"}
+        nws_results: list[tuple[datetime, float, float | None, float | None, float | None] | None] = []
+        if self._external_client is not None:
+            resp = await _get_with_retry(self._external_client, self.base_url, params=params)
+        else:
+            async with httpx.AsyncClient(
+                timeout=self.timeout, headers=DEFAULT_HTTP_HEADERS
+            ) as client:
+                nws_coros = [self._fetch_nws_latest(client, s) for s in constituents]
+                resp, nws_tuple = await asyncio.gather(
+                    _get_with_retry(client, self.base_url, params=params),
+                    asyncio.gather(*nws_coros),
+                )
+                nws_results = list(nws_tuple)
+        resp.raise_for_status()
+        records = resp.json()
+        if not isinstance(records, list) or not records:
+            return await self.fetch_latest(station.station_id, hours=hours)
+
+        by_station: dict[str, list[dict[str, object]]] = {}
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            sid = str(rec.get("icaoId", "")).upper()
+            if sid:
+                by_station.setdefault(sid, []).append(rec)
+
+        readings: list[LiveSensorReading] = []
+        for idx, sid in enumerate(constituents):
+            st_recs = by_station.get(sid.upper())
+            if not st_recs:
+                continue
+            try:
+                st_read = self.parse_awc_records(st_recs, station_id=sid.upper())
+            except Exception:
+                continue
+            nws_item = nws_results[idx] if idx < len(nws_results) else None
+            if nws_item is not None and nws_item[0] > st_read.observed_at:
+                obs_dt, temp_f, dewp_f, wind_kt, cloud_frac = nws_item
+                covs = dict(st_read.covariates)
+                if dewp_f is not None:
+                    covs["dewpoint"] = dewp_f
+                if wind_kt is not None:
+                    covs["wind_speed"] = wind_kt
+                if cloud_frac is not None:
+                    covs["cloud_cover"] = cloud_frac
+                    covs["solar_flux"] = max(0.0, 1.0 - cloud_frac)
+                st_read = st_read.model_copy(
+                    update={
+                        "observed_at": obs_dt,
+                        "actual_value": temp_f,
+                        "recent_values": [*st_read.recent_values[-3:], st_read.actual_value],
+                        "covariates": covs,
+                    }
+                )
+            readings.append(st_read)
+
+        if not readings:
+            return await self.fetch_latest(station.station_id, hours=hours)
+
+        mean_temp = round(sum(r.actual_value for r in readings) / len(readings), 2)
+        latest_obs = max(r.observed_at for r in readings)
+
+        # Align lag positions from newest-to-oldest across available stations
+        max_lags = min(4, max((len(r.recent_values) for r in readings), default=0))
+        blended_lags: list[float] = []
+        for rev_pos in range(max_lags, 0, -1):
+            vals = [
+                r.recent_values[-rev_pos]
+                for r in readings
+                if len(r.recent_values) >= rev_pos
+            ]
+            if vals:
+                blended_lags.append(round(sum(vals) / len(vals), 2))
+
+        cov_keys = ("cloud_cover", "dewpoint", "wind_speed", "solar_flux")
+        blended_covs: dict[str, float] = {}
+        for k in cov_keys:
+            c_vals = [float(r.covariates[k]) for r in readings if k in r.covariates]
+            blended_covs[k] = round(sum(c_vals) / len(c_vals), 3) if c_vals else 0.0
+
+        return LiveSensorReading(
+            station_id=station.station_id,
+            observed_at=latest_obs,
+            actual_value=mean_temp,
+            recent_values=blended_lags,
+            covariates=blended_covs,
+        )
+
     @classmethod
     def parse_awc_records(
         cls,
@@ -320,10 +430,12 @@ class OpenMeteoNOAAModelClient:
         client: httpx.AsyncClient | None = None,
         base_url: str = OPEN_METEO_URL,
         timeout: float = 10.0,
+        cache_ttl_seconds: float = 1200.0,
     ) -> None:
         self._external_client = client
         self.base_url = base_url
         self.timeout = timeout
+        self.cache_ttl_seconds = cache_ttl_seconds
 
     async def fetch_hrrr_and_nbm(
         self,
@@ -332,6 +444,21 @@ class OpenMeteoNOAAModelClient:
         target_time: datetime,
     ) -> tuple[BaselineForecast, float | None]:
         """Fetch aligned HRRR BaselineForecast and optional NBM target-hour temperature (°F)."""
+        cache_dir = Path.home() / ".cache" / "pred_market_analyzer"
+        cache_file = cache_dir / f"om_live_{station.station_id}.json"
+        use_cache = self._external_client is None and self.cache_ttl_seconds > 0
+
+        if use_cache and cache_file.exists():
+            age = time.time() - cache_file.stat().st_mtime
+            if age < self.cache_ttl_seconds:
+                try:
+                    cached_payload = json.loads(cache_file.read_text(encoding="utf-8"))
+                    return self.parse_open_meteo_payload(
+                        cached_payload, current_time=current_time, target_time=target_time
+                    )
+                except Exception:
+                    pass
+
         params = {
             "latitude": f"{station.latitude:.4f}",
             "longitude": f"{station.longitude:.4f}",
@@ -342,15 +469,28 @@ class OpenMeteoNOAAModelClient:
             "timezone": "GMT",
             "forecast_days": "2",
         }
-        if self._external_client is not None:
-            resp = await _get_with_retry(self._external_client, self.base_url, params=params)
-        else:
-            async with httpx.AsyncClient(
-                timeout=self.timeout, headers=DEFAULT_HTTP_HEADERS
-            ) as client:
-                resp = await _get_with_retry(client, self.base_url, params=params)
-        resp.raise_for_status()
-        payload = resp.json()
+        try:
+            if self._external_client is not None:
+                resp = await _get_with_retry(self._external_client, self.base_url, params=params)
+            else:
+                async with httpx.AsyncClient(
+                    timeout=self.timeout, headers=DEFAULT_HTTP_HEADERS
+                ) as client:
+                    resp = await _get_with_retry(client, self.base_url, params=params)
+            resp.raise_for_status()
+            payload = resp.json()
+            if use_cache:
+                try:
+                    cache_dir.mkdir(parents=True, exist_ok=True)
+                    cache_file.write_text(json.dumps(payload), encoding="utf-8")
+                except Exception:
+                    pass
+        except Exception:
+            # If rate-limited (429) or transient failure, fall back to recent local cache (< 3h old)
+            if use_cache and cache_file.exists() and (time.time() - cache_file.stat().st_mtime) < 10800.0:
+                payload = json.loads(cache_file.read_text(encoding="utf-8"))
+            else:
+                raise
         return self.parse_open_meteo_payload(
             payload, current_time=current_time, target_time=target_time
         )
@@ -557,33 +697,61 @@ class PublicNOAAWeatherFeed(DataFeed):
         target_time: datetime,
         current_time: datetime | None = None,
     ) -> tuple[FeatureSnapshot, GaussianBenchmarkAdapter]:
-        """Concurrently fetch live METAR, NOAA HRRR baseline, and NOAA NBM Gaussian benchmark."""
+        """Concurrently fetch live Metro Index METAR blend, NOAA HRRR, NBM, and Kalshi index offset."""
         station = resolve_station(station_id)
         now = current_time or datetime.now(UTC)
+        use_external = self.metar_client._external_client is not None
+        mos_station = "KLGA" if station.station_id == "KNYC" else station.station_id
 
-        live_reading, (hrrr_baseline, om_nbm_temp), iem_entry = await asyncio.gather(
-            self.metar_client.fetch_latest(station.station_id, hours=6),
+        live_coro = (
+            self.metar_client.fetch_latest(station.station_id, hours=6)
+            if use_external or len(station.index_stations) <= 1
+            else self.metar_client.fetch_metro_latest(station, hours=6)
+        )
+        bias_coro = (
+            _zero_offset()
+            if use_external or len(station.index_stations) <= 1
+            else fetch_kalshi_metro_index_offset(station)
+        )
+
+        live_reading, (hrrr_baseline, om_nbm_temp), iem_entry, index_offset = await asyncio.gather(
+            live_coro,
             self.open_meteo_client.fetch_hrrr_and_nbm(
                 station=station,
                 current_time=now,
                 target_time=target_time,
             ),
             self.iem_nbm_client.fetch_nbm_entry(
-                station_id=station.station_id,
+                station_id=mos_station,
                 target_time=target_time,
             ),
+            bias_coro,
         )
 
-        # Combine Open-Meteo hourly NBM mean (exact hour resolution) with IEM NBM std (`tsd`)
+        if abs(index_offset) >= 0.01:
+            live_reading = live_reading.model_copy(
+                update={
+                    "actual_value": round(live_reading.actual_value + index_offset, 2),
+                    "recent_values": [round(v + index_offset, 2) for v in live_reading.recent_values],
+                }
+            )
+
+        # Anchor NBM benchmark to expected hourly change from calibrated live Metro Index
+        hrrr_delta = hrrr_baseline.target_value_forecast - hrrr_baseline.current_value_forecast
         if om_nbm_temp is not None:
-            nbm_mean = om_nbm_temp
-            nbm_std = iem_entry.std_temp_f if iem_entry is not None else 1.5
+            # Blend spatial NBM level with live-anchored HRRR hourly trajectory for metro indices
+            nbm_mean = (
+                round(0.55 * (live_reading.actual_value + hrrr_delta) + 0.45 * om_nbm_temp, 2)
+                if len(station.index_stations) > 1 and not use_external
+                else om_nbm_temp
+            )
+            nbm_std = iem_entry.std_temp_f if iem_entry is not None else 1.35
         elif iem_entry is not None:
             nbm_mean = iem_entry.mean_temp_f
             nbm_std = iem_entry.std_temp_f
         else:
-            nbm_mean = hrrr_baseline.target_value_forecast
-            nbm_std = 1.6
+            nbm_mean = round(live_reading.actual_value + hrrr_delta, 2)
+            nbm_std = 1.5
 
         if hrrr_baseline.covariates.get("solar_flux", 0.0) <= 0.005:
             live_covs = dict(live_reading.covariates)
@@ -616,6 +784,7 @@ class PublicNOAAWeatherFeed(DataFeed):
         return snapshot
 
 
+KALSHI_PUBLIC_BASE_URL = "https://api.elections.kalshi.com/trade-api/v2"
 IEM_ASOS_URL = "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py"
 _ASOS_SKY_MAP: dict[str, float] = {
     "CLR": 0.0,
@@ -626,6 +795,10 @@ _ASOS_SKY_MAP: dict[str, float] = {
     "OVC": 1.0,
     "VV": 1.0,
 }
+
+
+async def _zero_offset() -> float:
+    return 0.0
 
 
 def _parse_asos_float(val: str | None) -> float | None:
@@ -641,19 +814,162 @@ def _parse_asos_float(val: str | None) -> float | None:
         return None
 
 
+async def fetch_settled_kalshi_hourly_values(
+    series_ticker: str,
+    max_pages: int = 8,
+    cache_ttl_seconds: float = 1800.0,
+) -> dict[datetime, float]:
+    """Fetch recent settled Kalshi hourly `expiration_value`s keyed by UTC settlement hour."""
+    cache_dir = Path.home() / ".cache" / "pred_market_analyzer"
+    cache_file = cache_dir / f"kalshi_settled_{series_ticker.upper()}.json"
+    if cache_ttl_seconds > 0 and cache_file.exists():
+        if (time.time() - cache_file.stat().st_mtime) < cache_ttl_seconds:
+            try:
+                raw_map = json.loads(cache_file.read_text(encoding="utf-8"))
+                return {_parse_iso_utc(k): float(v) for k, v in raw_map.items()}
+            except Exception:
+                pass
+
+    settled: dict[datetime, float] = {}
+    cursor = ""
+    try:
+        async with httpx.AsyncClient(
+            base_url=KALSHI_PUBLIC_BASE_URL, timeout=15.0, headers=DEFAULT_HTTP_HEADERS
+        ) as client:
+            for _ in range(max_pages):
+                params: dict[str, str] = {
+                    "series_ticker": series_ticker.upper(),
+                    "status": "settled",
+                    "limit": "200",
+                }
+                if cursor:
+                    params["cursor"] = cursor
+                resp = await _get_with_retry(client, "/markets", params=params)
+                if resp.status_code != 200:
+                    break
+                body = resp.json()
+                for m in body.get("markets", []) or []:
+                    ct_raw = m.get("close_time")
+                    exp_val = m.get("expiration_value")
+                    if isinstance(ct_raw, str) and exp_val is not None:
+                        try:
+                            dt = _parse_iso_utc(ct_raw).replace(minute=0, second=0, microsecond=0)
+                            settled[dt] = float(exp_val)
+                        except (ValueError, TypeError):
+                            continue
+                cursor = str(body.get("cursor") or "")
+                if not cursor:
+                    break
+        if settled and cache_ttl_seconds > 0:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            serializable = {dt.isoformat(): val for dt, val in settled.items()}
+            cache_file.write_text(json.dumps(serializable), encoding="utf-8")
+    except Exception:
+        if cache_file.exists():
+            try:
+                raw_map = json.loads(cache_file.read_text(encoding="utf-8"))
+                return {_parse_iso_utc(k): float(v) for k, v in raw_map.items()}
+            except Exception:
+                pass
+    return settled
+
+
+async def fetch_kalshi_metro_index_offset(
+    station: WeatherStation,
+    cache_ttl_seconds: float = 1800.0,
+) -> float:
+    """Calibrate weekly Monday 00:00 UTC Kalshi Weather Index offset vs raw constituent ASOS mean."""
+    if len(station.index_stations) <= 1:
+        return 0.0
+    cache_dir = Path.home() / ".cache" / "pred_market_analyzer"
+    cache_file = cache_dir / f"metro_offset_{station.kalshi_hourly_series}.json"
+    if cache_ttl_seconds > 0 and cache_file.exists():
+        if (time.time() - cache_file.stat().st_mtime) < cache_ttl_seconds:
+            try:
+                return float(json.loads(cache_file.read_text(encoding="utf-8"))["offset"])
+            except Exception:
+                pass
+
+    try:
+        settled = await fetch_settled_kalshi_hourly_values(
+            station.kalshi_hourly_series, max_pages=3, cache_ttl_seconds=cache_ttl_seconds
+        )
+        if not settled:
+            return 0.0
+
+        end_dt = datetime.now(UTC)
+        start_dt = end_dt - timedelta(days=3)
+        asos_params: list[tuple[str, str]] = [
+            ("data", "tmpf"),
+            ("year1", str(start_dt.year)),
+            ("month1", str(start_dt.month)),
+            ("day1", str(start_dt.day)),
+            ("year2", str(end_dt.year)),
+            ("month2", str(end_dt.month)),
+            ("day2", str(end_dt.day)),
+            ("tz", "UTC"),
+            ("format", "onlycomma"),
+            ("report_type", "3"),
+        ]
+        for sid in station.index_stations:
+            asos_code = sid[1:] if len(sid) == 4 and sid.startswith("K") else sid
+            asos_params.append(("station", asos_code))
+
+        async with httpx.AsyncClient(timeout=15.0, headers=DEFAULT_HTTP_HEADERS) as client:
+            ar = await _get_with_retry(client, IEM_ASOS_URL, params=tuple(asos_params))
+        ar.raise_for_status()
+
+        by_hr_st: dict[tuple[datetime, str], tuple[float, float]] = {}
+        for row in csv.DictReader(io.StringIO(ar.text)):
+            valid_raw = row.get("valid")
+            tmpf = _parse_asos_float(row.get("tmpf"))
+            st_raw = (row.get("station") or "").strip().upper()
+            if not valid_raw or tmpf is None or not st_raw:
+                continue
+            icao = f"K{st_raw}" if len(st_raw) == 3 else st_raw
+            dt = datetime.strptime(valid_raw.strip(), "%Y-%m-%d %H:%M").replace(tzinfo=UTC)
+            bhr = (dt + timedelta(minutes=30)).replace(minute=0, second=0, microsecond=0)
+            dist = abs((bhr - dt).total_seconds())
+            prev = by_hr_st.get((bhr, icao))
+            if prev is None or dist < prev[0]:
+                by_hr_st[(bhr, icao)] = (dist, tmpf)
+
+        min_stations = max(2, len(station.index_stations) - 2)
+        diffs: list[float] = []
+        # Restrict to current calibration week (since Monday 00:00 UTC) when >= 6 hours exist
+        monday_utc = (end_dt - timedelta(days=end_dt.weekday())).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        for hr, kval in sorted(settled.items()):
+            if hr < monday_utc and len(settled) >= 12:
+                continue
+            vals = [by_hr_st[(hr, s)][1] for s in station.index_stations if (hr, s) in by_hr_st]
+            if len(vals) >= min_stations:
+                diffs.append(kval - (sum(vals) / len(vals)))
+
+        offset = round(sum(diffs[-36:]) / len(diffs[-36:]), 3) if diffs else 0.0
+        offset = min(max(offset, -2.5), 2.5)
+        if cache_ttl_seconds > 0:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            cache_file.write_text(json.dumps({"offset": offset, "n": len(diffs)}), encoding="utf-8")
+        return offset
+    except Exception:
+        return 0.0
+
+
 async def fetch_historical_training_samples(
     station_id: str,
     days: int = 60,
     cache_ttl_seconds: float = 6.0 * 3600.0,
 ) -> tuple[list[FeatureSnapshot], list[float], list[float]]:
-    """Fetch aligned historical IEM ASOS METAR + Open-Meteo HRRR/NBM samples for live training.
+    """Fetch aligned historical Metro-Index ASOS + Open-Meteo HRRR/NBM + settled Kalshi targets.
 
-    Caches the aligned dataset under `~/.cache/pred_market_analyzer/` for `cache_ttl_seconds`
-    (default 6 hours) to avoid repeated 60-day Open-Meteo calls.
+    Blends all constituent ASOS stations for Kalshi Metro Weather Index series and uses
+    official settled Kalshi `expiration_value` deltas wherever available.
     """
     station = resolve_station(station_id)
     cache_dir = Path.home() / ".cache" / "pred_market_analyzer"
-    cache_file = cache_dir / f"hist_v2_{station.station_id}_{days}d.json"
+    cache_file = cache_dir / f"hist_v3_metro_{station.station_id}_{days}d.json"
     if cache_ttl_seconds > 0 and cache_file.exists():
         age = time.time() - cache_file.stat().st_mtime
         if age < cache_ttl_seconds:
@@ -667,12 +983,10 @@ async def fetch_historical_training_samples(
             except Exception:
                 pass
 
-    asos_id = station.station_id[1:] if len(station.station_id) == 4 and station.station_id.startswith("K") else station.station_id
     end_dt = datetime.now(UTC)
     start_dt = end_dt - timedelta(days=days + 1)
 
-    asos_params: tuple[tuple[str, str], ...] = (
-        ("station", asos_id),
+    asos_params_list: list[tuple[str, str]] = [
         ("data", "tmpf"),
         ("data", "dwpf"),
         ("data", "sknt"),
@@ -691,7 +1005,11 @@ async def fetch_historical_training_samples(
         ("trace", "T"),
         ("direct", "no"),
         ("report_type", "3"),
-    )
+    ]
+    for sid in station.index_stations:
+        asos_code = sid[1:] if len(sid) == 4 and sid.startswith("K") else sid
+        asos_params_list.append(("station", asos_code))
+
     om_params = {
         "latitude": f"{station.latitude:.4f}",
         "longitude": f"{station.longitude:.4f}",
@@ -704,20 +1022,34 @@ async def fetch_historical_training_samples(
         "forecast_days": "1",
     }
 
-    async with httpx.AsyncClient(timeout=30.0, headers=DEFAULT_HTTP_HEADERS) as client:
-        asos_resp, om_resp = await asyncio.gather(
-            _get_with_retry(client, IEM_ASOS_URL, params=asos_params),
-            _get_with_retry(client, OPEN_METEO_URL, params=om_params),
-        )
-    asos_resp.raise_for_status()
-    om_resp.raise_for_status()
+    try:
+        async with httpx.AsyncClient(timeout=30.0, headers=DEFAULT_HTTP_HEADERS) as client:
+            asos_resp, om_resp, settled_kalshi = await asyncio.gather(
+                _get_with_retry(client, IEM_ASOS_URL, params=tuple(asos_params_list)),
+                _get_with_retry(client, OPEN_METEO_URL, params=om_params),
+                fetch_settled_kalshi_hourly_values(station.kalshi_hourly_series, max_pages=10),
+            )
+        asos_resp.raise_for_status()
+        om_resp.raise_for_status()
+    except Exception:
+        # Stale cache fallback if Open-Meteo or IEM throttles
+        if cache_file.exists():
+            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            return (
+                [FeatureSnapshot.model_validate(s) for s in cached["snapshots"]],
+                [float(x) for x in cached["realized_deltas"]],
+                [float(x) for x in cached["nbm_means"]],
+            )
+        raise
 
-    obs_by_hr: dict[datetime, tuple[float, dict[str, float]]] = {}
+    obs_by_hr_st: dict[tuple[datetime, str], tuple[float, dict[str, float]]] = {}
     for row in csv.DictReader(io.StringIO(asos_resp.text)):
         valid_raw = row.get("valid")
         tmpf = _parse_asos_float(row.get("tmpf"))
-        if not valid_raw or tmpf is None:
+        st_raw = (row.get("station") or "").strip().upper()
+        if not valid_raw or tmpf is None or not st_raw:
             continue
+        icao = f"K{st_raw}" if len(st_raw) == 3 else st_raw
         dt = datetime.strptime(valid_raw.strip(), "%Y-%m-%d %H:%M").replace(tzinfo=UTC)
         bucket_hr = (dt + timedelta(minutes=30)).replace(minute=0, second=0, microsecond=0)
         dist_sec = abs((bucket_hr - dt).total_seconds())
@@ -730,9 +1062,28 @@ async def fetch_historical_training_samples(
             "sknt": sknt if sknt is not None else 0.0,
             "cloud_cover": _ASOS_SKY_MAP.get(sky, 0.0),
         }
-        prev = obs_by_hr.get(bucket_hr)
+        prev = obs_by_hr_st.get((bucket_hr, icao))
         if prev is None or dist_sec < prev[0]:
-            obs_by_hr[bucket_hr] = (dist_sec, payload)
+            obs_by_hr_st[(bucket_hr, icao)] = (dist_sec, payload)
+
+    all_hours = sorted({hr for (hr, _) in obs_by_hr_st})
+    min_constituents = 1 if len(station.index_stations) == 1 else max(2, len(station.index_stations) - 2)
+    obs_clean: dict[datetime, dict[str, float]] = {}
+    for hr in all_hours:
+        st_payloads = [
+            obs_by_hr_st[(hr, s)][1]
+            for s in station.index_stations
+            if (hr, s) in obs_by_hr_st
+        ]
+        if len(st_payloads) < min_constituents:
+            continue
+        n_st = len(st_payloads)
+        obs_clean[hr] = {
+            "tmpf": sum(p["tmpf"] for p in st_payloads) / n_st,
+            "dwpf": sum(p["dwpf"] for p in st_payloads) / n_st,
+            "sknt": sum(p["sknt"] for p in st_payloads) / n_st,
+            "cloud_cover": sum(p["cloud_cover"] for p in st_payloads) / n_st,
+        }
 
     hourly = om_resp.json().get("hourly", {})
     raw_times = hourly.get("time", [])
@@ -768,7 +1119,6 @@ async def fetch_historical_training_samples(
     snapshots: list[FeatureSnapshot] = []
     realized_deltas: list[float] = []
     nbm_means: list[float] = []
-    obs_clean = {hr: data for hr, (_, data) in obs_by_hr.items()}
 
     for target_hr in sorted(set(obs_clean.keys()) & set(om_by_hr.keys())):
         open_hr = target_hr - timedelta(hours=1)
@@ -778,12 +1128,23 @@ async def fetch_historical_training_samples(
         target_obs = obs_clean[target_hr]
         hrrr_open = om_by_hr[open_hr]
         hrrr_targ = om_by_hr[target_hr]
+
+        # When both open_hr and target_hr have official settled Kalshi Metro Index values,
+        # use the exact Kalshi index trajectory!
+        open_val = settled_kalshi.get(open_hr, live_obs["tmpf"])
+        targ_val = settled_kalshi.get(target_hr, target_obs["tmpf"])
         recent = [
-            obs_clean[open_hr - timedelta(hours=lag)]["tmpf"]
+            settled_kalshi.get(open_hr - timedelta(hours=lag), obs_clean[open_hr - timedelta(hours=lag)]["tmpf"])
             for lag in (3, 2, 1)
             if (open_hr - timedelta(hours=lag)) in obs_clean
         ]
         is_day = hrrr_open["solar_flux"] > 0.005 or hrrr_targ["solar_flux"] > 0.005
+        hrrr_delta = hrrr_targ["hrrr_temp"] - hrrr_open["hrrr_temp"]
+        eff_nbm = (
+            0.55 * (open_val + hrrr_delta) + 0.45 * hrrr_targ["nbm_temp"]
+            if len(station.index_stations) > 1
+            else hrrr_targ["nbm_temp"]
+        )
         snapshots.append(
             FeatureSnapshot(
                 event_id=f"HIST-{station.station_id}-{target_hr.strftime('%Y%m%d%H')}",
@@ -805,8 +1166,8 @@ async def fetch_historical_training_samples(
                 live=LiveSensorReading(
                     station_id=station.station_id,
                     observed_at=open_hr,
-                    actual_value=live_obs["tmpf"],
-                    recent_values=recent,
+                    actual_value=round(open_val, 2),
+                    recent_values=[round(x, 2) for x in recent],
                     covariates={
                         "cloud_cover": live_obs["cloud_cover"],
                         "dewpoint": live_obs["dwpf"],
@@ -816,8 +1177,8 @@ async def fetch_historical_training_samples(
                 ),
             )
         )
-        realized_deltas.append(target_obs["tmpf"] - live_obs["tmpf"])
-        nbm_means.append(hrrr_targ["nbm_temp"])
+        realized_deltas.append(round(targ_val - open_val, 3))
+        nbm_means.append(round(eff_nbm, 2))
 
     if cache_ttl_seconds > 0 and snapshots:
         try:

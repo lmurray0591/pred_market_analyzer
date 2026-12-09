@@ -346,6 +346,17 @@ class RiskLimits(BaseModel):
         le=1.0,
         description="Upper clamp on effective model probability to prevent tail overconfidence.",
     )
+    kelly_fraction: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="Fractional-Kelly sizing multiplier (0.0 disables, 0.25 = quarter-Kelly).",
+    )
+    bankroll_usd: float | None = Field(
+        default=None,
+        gt=0.0,
+        description="Optional account bankroll in USD used when kelly_fraction > 0.",
+    )
 
     @model_validator(mode="after")
     def _validate_consistency(self) -> RiskLimits:

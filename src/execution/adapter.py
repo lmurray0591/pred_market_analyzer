@@ -825,12 +825,16 @@ class KalshiAdapter(ExchangeAdapter):
         if self.dry_run:
             logger.info("[DRY-RUN][Kalshi] Simulated cancel for %s", order_id)
             return True
-        endpoint = f"/portfolio/orders/{quote(order_id, safe='')}"
-        headers = self.sign_request("DELETE", endpoint)
         client = self._get_client()
-        resp = await client.delete(endpoint, headers=headers)
-        resp.raise_for_status()
-        return True
+        encoded_id = quote(order_id, safe="")
+        for endpoint in (f"/portfolio/events/orders/{encoded_id}", f"/portfolio/orders/{encoded_id}"):
+            headers = self.sign_request("DELETE", endpoint)
+            resp = await client.delete(endpoint, headers=headers)
+            if resp.status_code in {404, 410}:
+                continue
+            resp.raise_for_status()
+            return True
+        return False
 
     async def cancel_all(self, event_id: str | None = None) -> int:
         if self.dry_run:

@@ -15,6 +15,7 @@ from src.backtest.engine import (
     HistoricalEventReplay,
     build_synthetic_opening_books,
 )
+from src.data.archive import append_live_forecast_archive
 from src.data.features import DisagreementFeatureBuilder
 from src.data.feeds import SyntheticWeatherGenerator
 from src.data.live_feeds import (
@@ -24,8 +25,9 @@ from src.data.live_feeds import (
 )
 from src.execution.adapter import KalshiAdapter, KalshiCredentials, PaperExchangeAdapter
 from src.execution.edge import EdgeCalculator, KalshiFeeModel
+from src.execution.risk import RiskManager
 from src.execution.sniper import OpeningQuoteSniper
-from src.execution.trade_log import append_trade_fills
+from src.execution.trade_log import append_trade_fills, reconcile_settled_trades, summarize_trade_log
 from src.models.base import DEFAULT_DELTAS
 from src.models.benchmark_feed import GaussianBenchmarkAdapter, NBMStationBulletinParser
 from src.models.ensemble import DEFAULT_ENSEMBLE_WEIGHTS, LogOddsEnsemble, evaluate_calibration
@@ -56,7 +58,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "command",
-        choices=["backtest", "snipe-demo", "live-dry-run", "live-snipe"],
+        choices=["backtest", "snipe-demo", "live-dry-run", "live-snipe", "live-daemon"],
         default="backtest",
         nargs="?",
         help="Execution workflow to run (default: backtest).",
@@ -196,6 +198,29 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Cancel pre-existing resting orders on the target event before quoting.",
+    )
+    parser.add_argument(
+        "--kelly-fraction",
+        type=float,
+        default=None,
+        help="Fractional-Kelly sizing multiplier (defaults to 0.25 for live-snipe, 0.0 otherwise).",
+    )
+    parser.add_argument(
+        "--series-list",
+        default="KXTEMPLAXHS,KXTEMPNYCHS,KXTEMPCHIHS,KXTEMPMIAH",
+        help="Comma-separated Kalshi series list for live-daemon.",
+    )
+    parser.add_argument(
+        "--cycle-seconds",
+        type=float,
+        default=240.0,
+        help="Seconds between multi-city daemon scan & quote-refresh cycles (default: 240s).",
+    )
+    parser.add_argument(
+        "--max-cycles",
+        type=int,
+        default=0,
+        help="Optional cycle limit for live-daemon (0 runs continuously 24/7).",
     )
     return parser
 
@@ -577,6 +602,7 @@ async def run_live_snipe(
     credentials: KalshiCredentials,
     config: SniperConfig,
     cancel_resting: bool = False,
+    shared_risk_manager: RiskManager | None = None,
 ) -> None:
     """Run OpeningQuoteSniper against Kalshi (DRY-RUN by default, or LIVE with RSA signing)."""
     config.validate_live_authorization(has_credentials=credentials.is_configured)
@@ -591,6 +617,7 @@ async def run_live_snipe(
 
     await adapter.connect()
     try:
+        balance_usd: float | None = None
         if not config.is_dry_run:
             balance_usd = await adapter.fetch_balance()
             print(f"Kalshi Account Cash Balance: ${balance_usd:,.2f}")
@@ -696,15 +723,35 @@ async def run_live_snipe(
             blended_dist = ensemble.blend_distributions(
                 {"ladder": dist_ladder, "nn": dist_nn, "benchmark": dist_nbm}
             )
-            mode_label = f"{history_days}D HISTORICAL NOAA/METAR XGB+MLP+NBM"
+            mode_label = f"{history_days}D METRO-INDEX XGB+MLP+NBM"
+
+        append_live_forecast_archive(
+            Path("live_feature_archive.jsonl"),
+            event_id=event_id,
+            station_id=station.station_id,
+            snapshot=feature_snap,
+            nbm_mean=nbm_adapter.mean,
+            nbm_std=nbm_adapter.std,
+            distribution=blended_dist,
+        )
 
         mode_tag = "DRY-RUN" if config.is_dry_run else "LIVE REAL MONEY"
         print(
             f"=== Kalshi Sniper ({mode_tag} | {config.execution_style.value.upper()} | {mode_label}) ==="
         )
-        print(f"Event: {event_id} | Station: {station.station_id} | Base URL: {credentials.base_url}")
+        print(
+            f"Event: {event_id} | Metro: {station.station_id} ({len(station.index_stations)} stns) "
+            f"| Index={ref_val:.2f}°F | NBM={nbm_adapter.mean:.2f}°F"
+        )
 
-        sniper = OpeningQuoteSniper(adapter=adapter, config=config)
+        local_rm = RiskManager(limits=config.risk_limits)
+        if shared_risk_manager is not None and shared_risk_manager.kill_switch_triggered:
+            local_rm.trigger_kill_switch(
+                shared_risk_manager.kill_switch_reason or "Portfolio kill switch active"
+            )
+        sniper = OpeningQuoteSniper(adapter=adapter, config=config, risk_manager=local_rm)
+        if balance_usd is not None:
+            sniper.risk_manager.set_bankroll(balance_usd)
         if not config.is_dry_run:
             if cancel_resting:
                 cancelled = await adapter.cancel_all(event_id=event_id)
@@ -753,6 +800,121 @@ async def run_live_snipe(
         await adapter.disconnect()
 
 
+async def run_live_daemon(
+    series_list: list[str],
+    polls: int,
+    poll_interval: float,
+    benchmark_only: bool,
+    history_days: int,
+    cycle_seconds: float,
+    max_cycles: int,
+    credentials: KalshiCredentials,
+    config: SniperConfig,
+) -> None:
+    """Autonomous 24/7 multi-city sniper & dynamic maker-quote daemon for local Apple Silicon."""
+    config.validate_live_authorization(has_credentials=credentials.is_configured)
+    trade_log_path = Path("live_trades.jsonl")
+    shared_rm = RiskManager(limits=config.risk_limits)
+
+    # In daemon mode, quotes stay resting across the cycle and are cancelled/replaced next cycle
+    daemon_config = config.model_copy(update={"maker_ttl_seconds": 0.0})
+    cycle = 0
+
+    print(
+        f"=== Starting Kalshi Autonomous Daemon ({'DRY-RUN' if config.is_dry_run else 'LIVE'}) ===\n"
+        f"Series: {', '.join(series_list)} | Style: {daemon_config.execution_style.value.upper()} "
+        f"| Cycle: {cycle_seconds:.0f}s | Daily Max Loss: ${config.risk_limits.daily_max_loss_usd:.2f}"
+    )
+
+    while max_cycles <= 0 or cycle < max_cycles:
+        cycle += 1
+        cycle_start = datetime.now(UTC)
+        print(f"\n--- Daemon Cycle #{cycle} @ {cycle_start.isoformat()} ---")
+
+        # 1. Reconcile any newly settled trades & enforce portfolio daily max-loss kill switch
+        newly_settled = await reconcile_settled_trades(
+            trade_log_path, base_url=credentials.base_url
+        )
+        for rec in newly_settled:
+            pnl = float(rec.get("realized_pnl_usd", 0.0))
+            shared_rm.record_realized_pnl(pnl)
+            outcome_str = "WIN" if rec.get("won") else "LOSS"
+            print(
+                f"  [SETTLED {outcome_str}] {rec.get('market_id')} | "
+                f"exp={rec.get('expiration_value')} | pnl=${pnl:+.2f}"
+            )
+
+        if trade_log_path.exists():
+            stats = summarize_trade_log(trade_log_path)
+            if stats.settled_trades > 0:
+                wr = 100.0 * stats.wins / stats.settled_trades
+                print(
+                    f"  Ledger: {stats.settled_trades} settled ({stats.wins}W/{stats.losses}L = {wr:.1f}%) "
+                    f"| Net Realized P&L: ${stats.realized_pnl_usd:+.2f}"
+                )
+
+        if shared_rm.kill_switch_triggered:
+            print(f"CRITICAL: {shared_rm.kill_switch_reason} — cancelling all resting orders.")
+            if not daemon_config.is_dry_run:
+                cleanup = KalshiAdapter(credentials=credentials, dry_run=False)
+                await cleanup.connect()
+                try:
+                    await cleanup.cancel_all()
+                finally:
+                    await cleanup.disconnect()
+            break
+
+        # 2. Avoid quoting stale orders in the final 4 minutes before `:00` hourly close
+        minute_of_hour = cycle_start.minute
+        in_blackout = minute_of_hour >= 56
+
+        for series in series_list:
+            if in_blackout:
+                if not daemon_config.is_dry_run:
+                    cleanup = KalshiAdapter(credentials=credentials, dry_run=False)
+                    await cleanup.connect()
+                    try:
+                        st = resolve_station(series)
+                        evs = await cleanup.fetch_open_events_for_series(st.kalshi_hourly_series)
+                        if evs:
+                            c_num = await cleanup.cancel_all(event_id=evs[0])
+                            if c_num:
+                                print(f"  End-of-hour cleanup: cancelled {c_num} order(s) on {evs[0]}")
+                    except Exception as exc:
+                        logger.warning("Cleanup warning for %s: %s", series, exc)
+                    finally:
+                        await cleanup.disconnect()
+                continue
+
+            try:
+                await run_live_snipe(
+                    series_or_station=series,
+                    explicit_event_id="",
+                    polls=polls,
+                    poll_interval=poll_interval,
+                    benchmark_only=benchmark_only,
+                    history_days=history_days,
+                    credentials=credentials,
+                    config=daemon_config,
+                    cancel_resting=True,
+                    shared_risk_manager=shared_rm,
+                )
+            except Exception as exc:
+                logger.warning("Daemon cycle error on %s: %s", series, exc)
+
+        if max_cycles > 0 and cycle >= max_cycles:
+            break
+
+        now_utc = datetime.now(UTC)
+        # Wake right after `:00:05` if the next top-of-hour market open is sooner than cycle_seconds
+        next_hour = (now_utc + timedelta(hours=1)).replace(minute=0, second=5, microsecond=0)
+        sec_to_next_hour = (next_hour - now_utc).total_seconds()
+        elapsed = (now_utc - cycle_start).total_seconds()
+        sleep_sec = max(15.0, min(cycle_seconds - elapsed, sec_to_next_hour))
+        print(f"Sleeping {sleep_sec:.1f}s until next scan (or :00:05 top-of-hour open)...")
+        await asyncio.sleep(sleep_sec)
+
+
 def main() -> None:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
@@ -761,25 +923,31 @@ def main() -> None:
     args = _build_parser().parse_args()
 
     mode = TradingMode.DRY_RUN if args.dry_run else TradingMode.LIVE
-    is_kalshi_live_cmd = args.command in {"live-dry-run", "live-snipe"}
+    is_kalshi_live_cmd = args.command in {"live-dry-run", "live-snipe", "live-daemon"}
+    is_real_kalshi_exec = args.command in {"live-snipe", "live-daemon"}
     snipe_window = args.snipe_window if is_kalshi_live_cmd else 900.0
     max_event_lots = max(args.max_lots * 5, 500) if args.max_lots >= 100 else max(args.max_lots * 2, args.max_lots)
     min_exec_price = (
-        args.min_price if args.min_price is not None else (0.35 if args.command == "live-snipe" else 0.02)
+        args.min_price if args.min_price is not None else (0.30 if is_real_kalshi_exec else 0.02)
     )
     max_exec_price = (
-        args.max_price if args.max_price is not None else (0.65 if args.command == "live-snipe" else 0.98)
+        args.max_price if args.max_price is not None else (0.70 if is_real_kalshi_exec else 0.98)
     )
     max_edge_cap = (
-        args.max_net_edge if args.max_net_edge is not None else (0.45 if args.command == "live-snipe" else 1.0)
+        args.max_net_edge if args.max_net_edge is not None else (0.45 if is_real_kalshi_exec else 1.0)
     )
     mkt_prior_w = (
         args.market_prior_weight
         if args.market_prior_weight is not None
-        else (0.20 if args.command == "live-snipe" else 0.0)
+        else (0.20 if is_real_kalshi_exec else 0.0)
     )
-    p_floor = 0.04 if args.command == "live-snipe" else 0.0
-    p_ceil = 0.96 if args.command == "live-snipe" else 1.0
+    p_floor = 0.04 if is_real_kalshi_exec else 0.0
+    p_ceil = 0.96 if is_real_kalshi_exec else 1.0
+    kelly_frac = (
+        args.kelly_fraction
+        if args.kelly_fraction is not None
+        else (0.25 if is_real_kalshi_exec else 0.0)
+    )
     limits = RiskLimits(
         max_lots_per_trade=args.max_lots,
         max_lots_per_rung=args.max_lots,
@@ -793,7 +961,13 @@ def main() -> None:
         market_prior_weight=mkt_prior_w,
         prob_floor=p_floor,
         prob_ceil=p_ceil,
+        kelly_fraction=kelly_frac,
         snipe_window_seconds=snipe_window,
+    )
+    eff_style = (
+        ExecutionStyle.HYBRID
+        if args.command == "live-daemon" and args.execution_style == "taker"
+        else ExecutionStyle(args.execution_style)
     )
     config = SniperConfig(
         exchange=ExchangeName.KALSHI if is_kalshi_live_cmd else (
@@ -802,12 +976,12 @@ def main() -> None:
         mode=mode,
         confirm_live_trading=(args.confirm_live_trading == LIVE_TRADING_CONFIRMATION_PHRASE),
         live_confirmation_phrase=args.confirm_live_trading,
-        execution_style=ExecutionStyle(args.execution_style),
+        execution_style=eff_style,
         maker_ttl_seconds=args.maker_ttl,
         risk_limits=limits,
     )
 
-    creds = KalshiCredentials.from_env() if args.command == "live-snipe" else KalshiCredentials()
+    creds = KalshiCredentials.from_env() if is_real_kalshi_exec else KalshiCredentials()
     if mode == TradingMode.LIVE:
         config.validate_live_authorization(has_credentials=creds.is_configured)
 
@@ -823,6 +997,21 @@ def main() -> None:
                 polls=args.polls,
                 poll_interval=args.poll_interval,
                 benchmark_only=args.benchmark_only,
+                config=config,
+            )
+        )
+    elif args.command == "live-daemon":
+        series_items = [s.strip() for s in args.series_list.split(",") if s.strip()]
+        asyncio.run(
+            run_live_daemon(
+                series_list=series_items,
+                polls=max(1, args.polls),
+                poll_interval=args.poll_interval,
+                benchmark_only=args.benchmark_only,
+                history_days=args.history_days,
+                cycle_seconds=args.cycle_seconds,
+                max_cycles=args.max_cycles,
+                credentials=creds,
                 config=config,
             )
         )

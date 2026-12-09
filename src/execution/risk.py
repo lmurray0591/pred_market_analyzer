@@ -34,6 +34,12 @@ class RiskManager:
         self._rung_lots: dict[tuple[str, str], int] = defaultdict(int)
         self._event_lots: dict[str, int] = defaultdict(int)
         self._event_notional_usd: dict[str, float] = defaultdict(float)
+        self._bankroll_usd: float | None = self.limits.bankroll_usd
+
+    def set_bankroll(self, bankroll_usd: float) -> None:
+        """Update live account bankroll in USD for fractional-Kelly position sizing."""
+        if bankroll_usd > 0.0:
+            self._bankroll_usd = float(bankroll_usd)
 
     def _roll_day_if_needed(self, trade_date: date) -> None:
         if self._current_day is None:
@@ -185,6 +191,11 @@ class RiskManager:
             remaining_event,
             max_by_notional,
         )
+        if self.limits.kelly_fraction > 0.0 and self._bankroll_usd is not None and unit_risk < 1.0:
+            kelly_full_frac = max(0.0, signal.net_edge) / max(1e-6, 1.0 - unit_risk)
+            kelly_risk_usd = self._bankroll_usd * self.limits.kelly_fraction * kelly_full_frac
+            kelly_lots = max(1, math.floor(kelly_risk_usd / unit_risk))
+            qty = min(qty, kelly_lots)
         if qty <= 0:
             return RiskCheckResult(approved=False, approved_quantity=0, reason="Zero sized order")
 

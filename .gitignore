@@ -51,6 +51,7 @@ data/processed/
 shadow_records.jsonl
 shadow_report.txt
 live_trades.jsonl
+live_feature_archive.jsonl
 
 # OS / IDE
 .DS_Store
