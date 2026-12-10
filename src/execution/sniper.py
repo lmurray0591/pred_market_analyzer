@@ -27,6 +27,7 @@ from src.schemas import (
     OrderbookSnapshot,
     OrderFill,
     OrderRequest,
+    OrderSide,
     OrderStatus,
     OrderType,
     SniperConfig,
@@ -44,6 +45,7 @@ class CachedEventForecast:
     rungs: tuple[MarketRung, ...]
     distribution: ForecastDistribution
     cached_at: datetime
+    blocked_sides: dict[OrderSide, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -133,6 +135,7 @@ class OpeningQuoteSniper:
         rungs: list[MarketRung],
         open_time: datetime,
         distribution: ForecastDistribution,
+        blocked_sides: dict[OrderSide, str] | None = None,
     ) -> CachedEventForecast:
         """Cache a pre-computed ForecastDistribution ahead of market open."""
         if distribution.event_id != event_id:
@@ -145,6 +148,7 @@ class OpeningQuoteSniper:
             rungs=tuple(sorted(rungs, key=lambda r: r.threshold)),
             distribution=distribution,
             cached_at=self._clock(),
+            blocked_sides=dict(blocked_sides) if blocked_sides else None,
         )
         self._forecast_cache[event_id] = entry
         logger.info(
@@ -281,6 +285,19 @@ class OpeningQuoteSniper:
                 risk_result=None,
                 fill=None,
                 reason="Executable net edge below threshold or invalid book",
+            )
+            self._decisions.append(decision)
+            return decision
+
+        if cached.blocked_sides and signal.side in cached.blocked_sides:
+            decision = SniperDecision(
+                event_id=snapshot.event_id,
+                market_id=snapshot.market_id,
+                threshold=snapshot.threshold,
+                signal=signal,
+                risk_result=None,
+                fill=None,
+                reason=cached.blocked_sides[signal.side],
             )
             self._decisions.append(decision)
             return decision

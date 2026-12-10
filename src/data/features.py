@@ -113,6 +113,8 @@ class DisagreementFeatureBuilder:
             "doy_sin",
             "doy_cos",
             "is_daytime",
+            "obs_age_minutes",
+            "minutes_to_settlement",
         ]
         for key in self.covariate_keys:
             names.extend(
@@ -165,6 +167,13 @@ class DisagreementFeatureBuilder:
         else:
             is_daytime = 1.0 if 7.0 <= hour_frac <= 19.0 else 0.0
 
+        obs_age_min = max(
+            0.0, min(120.0, (base.issued_at - live.observed_at).total_seconds() / 60.0)
+        )
+        mins_to_settle = max(
+            0.0, min(120.0, (snapshot.target_time - base.issued_at).total_seconds() / 60.0)
+        )
+
         features: list[float] = [
             live.actual_value,
             base.current_value_forecast,
@@ -182,6 +191,8 @@ class DisagreementFeatureBuilder:
             math.sin(doy_angle),
             math.cos(doy_angle),
             is_daytime,
+            obs_age_min,
+            mins_to_settle,
         ]
 
         for key in self.covariate_keys:

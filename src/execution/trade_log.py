@@ -44,6 +44,7 @@ def append_trade_fills(
     event_id: str,
     station_id: str,
     fills: list[OrderFill],
+    regime: str = "steady",
 ) -> int:
     """Append live (non-dry-run) OrderFill records to a local JSONL ledger."""
     live_fills = [f for f in fills if not f.is_dry_run and f.filled_quantity > 0]
@@ -61,6 +62,7 @@ def append_trade_fills(
                 "client_order_id": fill.client_order_id,
                 "event_id": event_id,
                 "station_id": station_id,
+                "regime": regime,
                 "market_id": fill.market_id,
                 "threshold": fill.threshold,
                 "side": fill.side.value,

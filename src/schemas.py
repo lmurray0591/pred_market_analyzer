@@ -306,6 +306,11 @@ class RiskLimits(BaseModel):
     max_lots_per_rung: int = Field(
         default=100, ge=1, description="Cumulative contract cap per rung within an event."
     )
+    max_fills_per_rung: int = Field(
+        default=0,
+        ge=0,
+        description="Maximum number of separate fills/entries allowed per rung (0 = unlimited).",
+    )
     max_lots_per_event: int = Field(
         default=500, ge=1, description="Cumulative contract cap across all rungs of an event."
     )

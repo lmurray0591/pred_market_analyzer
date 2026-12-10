@@ -32,6 +32,7 @@ class RiskManager:
         self._kill_switch_reason: str | None = None
 
         self._rung_lots: dict[tuple[str, str], int] = defaultdict(int)
+        self._rung_fills: dict[tuple[str, str], int] = defaultdict(int)
         self._event_lots: dict[str, int] = defaultdict(int)
         self._event_notional_usd: dict[str, float] = defaultdict(float)
         self._bankroll_usd: float | None = self.limits.bankroll_usd
@@ -147,6 +148,15 @@ class RiskManager:
                 )
 
         rung_key = (signal.event_id, signal.market_id)
+        if (
+            self.limits.max_fills_per_rung > 0
+            and self._rung_fills[rung_key] >= self.limits.max_fills_per_rung
+        ):
+            return RiskCheckResult(
+                approved=False,
+                approved_quantity=0,
+                reason=f"Per-rung fill cap reached ({self.limits.max_fills_per_rung})",
+            )
         remaining_rung = self.limits.max_lots_per_rung - self._rung_lots[rung_key]
         if remaining_rung <= 0:
             return RiskCheckResult(
@@ -208,6 +218,7 @@ class RiskManager:
             return
         rung_key = (fill.event_id, fill.market_id)
         self._rung_lots[rung_key] += committed_qty
+        self._rung_fills[rung_key] += 1
         self._event_lots[fill.event_id] += committed_qty
 
         unit_cost = (
@@ -230,4 +241,5 @@ class RiskManager:
             if qty <= 0:
                 continue
             self._rung_lots[(event_id, market_id)] += int(qty)
+            self._rung_fills[(event_id, market_id)] += 1
             self._event_lots[event_id] += int(qty)

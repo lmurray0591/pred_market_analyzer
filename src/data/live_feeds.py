@@ -736,8 +736,25 @@ class PublicNOAAWeatherFeed(DataFeed):
                 }
             )
 
-        # Anchor NBM benchmark to expected hourly change from calibrated live Metro Index
         hrrr_delta = hrrr_baseline.target_value_forecast - hrrr_baseline.current_value_forecast
+        hrrr_baseline = hrrr_baseline.model_copy(update={"issued_at": now})
+
+        # Forward-nowcast stale observations (> 5 min old) to eliminate sunrise/sunset lag bias
+        obs_age_min = max(0.0, (now - live_reading.observed_at).total_seconds() / 60.0)
+        if not use_external and obs_age_min > 5.0:
+            lag_rate = (
+                live_reading.actual_value - live_reading.recent_values[-1]
+                if live_reading.recent_values
+                else hrrr_delta
+            )
+            blended_rate = max(-6.0, min(6.0, 0.70 * hrrr_delta + 0.30 * lag_rate))
+            nowcast_shift = max(-3.0, min(3.0, blended_rate * (min(obs_age_min, 60.0) / 60.0)))
+            if abs(nowcast_shift) >= 0.05:
+                live_reading = live_reading.model_copy(
+                    update={"actual_value": round(live_reading.actual_value + nowcast_shift, 2)}
+                )
+
+        # Anchor NBM benchmark to expected hourly change from calibrated live Metro Index
         if om_nbm_temp is not None:
             # Blend spatial NBM level with live-anchored HRRR hourly trajectory for metro indices
             nbm_mean = (

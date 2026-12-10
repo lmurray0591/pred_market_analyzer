@@ -15,7 +15,7 @@ from src.backtest.engine import (
     HistoricalEventReplay,
     build_synthetic_opening_books,
 )
-from src.data.archive import append_live_forecast_archive
+from src.data.archive import append_live_forecast_archive, load_settled_archive_samples
 from src.data.daily_feeds import (
     build_daily_forecast_distribution,
     build_daily_forecast_snapshot,
@@ -30,11 +30,13 @@ from src.data.feeds import SyntheticWeatherGenerator
 from src.data.live_feeds import (
     PublicNOAAWeatherFeed,
     fetch_historical_training_samples,
+    fetch_settled_kalshi_hourly_values,
     resolve_station,
 )
 from src.execution.adapter import KalshiAdapter, KalshiCredentials, PaperExchangeAdapter
 from src.execution.edge import EdgeCalculator, KalshiFeeModel
 from src.execution.risk import RiskManager
+from src.execution.self_review import OnlineSelfReviewEngine, classify_weather_regime
 from src.execution.sniper import OpeningQuoteSniper
 from src.execution.trade_log import append_trade_fills, reconcile_settled_trades, summarize_trade_log
 from src.models.base import DEFAULT_DELTAS
@@ -635,7 +637,7 @@ async def run_daily_snipe(
                 return
 
         rm = shared_risk_manager or RiskManager(limits=config.risk_limits)
-        if not config.is_dry_run and credentials.is_configured:
+        if credentials.is_configured:
             try:
                 bal = await adapter.fetch_balance()
                 rm.set_bankroll(float(bal))
@@ -768,6 +770,7 @@ async def run_live_snipe(
     config: SniperConfig,
     cancel_resting: bool = False,
     shared_risk_manager: RiskManager | None = None,
+    self_review: OnlineSelfReviewEngine | None = None,
 ) -> None:
     """Run OpeningQuoteSniper against Kalshi (DRY-RUN by default, or LIVE with RSA signing)."""
     config.validate_live_authorization(has_credentials=credentials.is_configured)
@@ -795,9 +798,12 @@ async def run_live_snipe(
     await adapter.connect()
     try:
         balance_usd: float | None = None
-        if not config.is_dry_run:
-            balance_usd = await adapter.fetch_balance()
-            print(f"Kalshi Account Cash Balance: ${balance_usd:,.2f}")
+        if credentials.is_configured:
+            try:
+                balance_usd = await adapter.fetch_balance()
+                print(f"Kalshi Account Cash Balance: ${balance_usd:,.2f}")
+            except Exception as exc:
+                logger.warning("Balance fetch skipped: %s", exc)
 
         event_id = explicit_event_id.strip().upper()
         if not event_id:
@@ -826,6 +832,23 @@ async def run_live_snipe(
         builder = DisagreementFeatureBuilder()
         feat_vec = builder.transform_one(feature_snap)
         feat_dict = builder.to_feature_dict(feature_snap)
+        regime = classify_weather_regime(
+            hrrr_delta=feat_dict["baseline_implied_delta"],
+            lag_1_change=feat_dict["lag_1_change"],
+        )
+
+        review = self_review
+        if review is None:
+            review = OnlineSelfReviewEngine()
+            review.refresh(Path("live_trades.jsonl"), Path("live_feature_archive.jsonl"))
+        bias_shift = review.bias_shift_f(station.station_id, regime)
+        if abs(bias_shift) >= 0.05:
+            nbm_adapter = GaussianBenchmarkAdapter(
+                mean=round(nbm_adapter.mean + bias_shift, 2),
+                std=nbm_adapter.std,
+                continuity_correction=nbm_adapter.continuity_correction,
+                source_name=nbm_adapter.source_name,
+            )
 
         ref_val = round(float(feature_snap.live.actual_value), 2)
         live_deltas = [round(r.threshold - ref_val, 4) for r in rungs]
@@ -840,6 +863,7 @@ async def run_live_snipe(
             hrrr_adj_mean = (
                 feature_snap.baseline.target_value_forecast
                 + 0.35 * feat_dict["disagreement_value"]
+                + bias_shift
             )
             dist_hrrr = GaussianBenchmarkAdapter(
                 mean=hrrr_adj_mean,
@@ -856,6 +880,16 @@ async def run_live_snipe(
                 station_id=station.station_id,
                 days=history_days,
             )
+            settled_map = await fetch_settled_kalshi_hourly_values(station.kalshi_hourly_series)
+            arch_snaps, arch_deltas, arch_nbms = load_settled_archive_samples(
+                Path("live_feature_archive.jsonl"),
+                station_id=station.station_id,
+                settled_by_hour=settled_map,
+            )
+            if arch_snaps:
+                hist_snaps = [*hist_snaps, *arch_snaps]
+                hist_deltas = [*hist_deltas, *arch_deltas]
+                hist_nbm_means = [*hist_nbm_means, *arch_nbms]
             if len(hist_snaps) < 80:
                 raise RuntimeError(
                     f"Insufficient historical NOAA/METAR samples ({len(hist_snaps)}) for {station.station_id}"
@@ -912,14 +946,19 @@ async def run_live_snipe(
             distribution=blended_dist,
         )
 
+        blocked_sides = review.blocked_sides_for(station.station_id, regime)
         mode_tag = "DRY-RUN" if config.is_dry_run else "LIVE REAL MONEY"
         print(
             f"=== Kalshi Sniper ({mode_tag} | {config.execution_style.value.upper()} | {mode_label}) ==="
         )
         print(
             f"Event: {event_id} | Metro: {station.station_id} ({len(station.index_stations)} stns) "
-            f"| Index={ref_val:.2f}°F | NBM={nbm_adapter.mean:.2f}°F"
+            f"| Index={ref_val:.2f}°F | NBM={nbm_adapter.mean:.2f}°F | Regime={regime} "
+            f"| Bias={bias_shift:+.2f}°F"
         )
+        if blocked_sides:
+            b_txt = "; ".join(f"{s.value}: {r}" for s, r in blocked_sides.items())
+            print(f"Active Guardrails: {b_txt}")
 
         local_rm = RiskManager(limits=config.risk_limits)
         if shared_risk_manager is not None and shared_risk_manager.kill_switch_triggered:
@@ -949,6 +988,7 @@ async def run_live_snipe(
             rungs=rungs,
             open_time=open_time,
             distribution=blended_dist,
+            blocked_sides=blocked_sides,
         )
         summary = await sniper.run_event(event_id)
 
@@ -970,6 +1010,7 @@ async def run_live_snipe(
                 event_id=event_id,
                 station_id=station.station_id,
                 fills=summary.fills,
+                regime=regime,
             )
             if logged:
                 print(f"Logged {logged} live fill(s) to live_trades.jsonl")
@@ -991,7 +1032,9 @@ async def run_live_daemon(
     """Autonomous 24/7 multi-city sniper & dynamic maker-quote daemon for local Apple Silicon."""
     config.validate_live_authorization(has_credentials=credentials.is_configured)
     trade_log_path = Path("live_trades.jsonl")
+    archive_path = Path("live_feature_archive.jsonl")
     shared_rm = RiskManager(limits=config.risk_limits)
+    self_review = OnlineSelfReviewEngine()
 
     # In daemon mode, quotes stay resting across the cycle and are cancelled/replaced next cycle
     daemon_config = config.model_copy(update={"maker_ttl_seconds": 0.0})
@@ -1020,6 +1063,9 @@ async def run_live_daemon(
                 f"  [SETTLED {outcome_str}] {rec.get('market_id')} | "
                 f"exp={rec.get('expiration_value')} | pnl=${pnl:+.2f}"
             )
+
+        self_review.refresh(trade_log_path, archive_path)
+        print(f"  {self_review.format_digest()}")
 
         if trade_log_path.exists():
             stats = summarize_trade_log(trade_log_path)
@@ -1075,6 +1121,7 @@ async def run_live_daemon(
                     config=daemon_config,
                     cancel_resting=True,
                     shared_risk_manager=shared_rm,
+                    self_review=self_review,
                 )
             except Exception as exc:
                 logger.warning("Daemon cycle error on %s: %s", series, exc)
@@ -1128,6 +1175,7 @@ def main() -> None:
     limits = RiskLimits(
         max_lots_per_trade=args.max_lots,
         max_lots_per_rung=args.max_lots,
+        max_fills_per_rung=1 if is_real_kalshi_exec else 0,
         max_lots_per_event=max_event_lots,
         max_notional_per_event_usd=args.max_notional_per_event,
         daily_max_loss_usd=args.daily_max_loss,
@@ -1142,7 +1190,7 @@ def main() -> None:
         snipe_window_seconds=snipe_window,
     )
     eff_style = (
-        ExecutionStyle.HYBRID
+        ExecutionStyle.MAKER
         if args.command == "live-daemon" and args.execution_style == "taker"
         else ExecutionStyle(args.execution_style)
     )
