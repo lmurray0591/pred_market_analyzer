@@ -132,7 +132,9 @@ class OnlineSelfReviewEngine:
         for rec in settled:
             st = str(rec.get("station_id", "UNKNOWN")).upper()
             side = str(rec.get("side", ""))
-            regime = str(rec.get("regime", "steady"))
+            # Keep pre-regime legacy rows separate so old unguarded trades don't poison 'steady'
+            raw_regime = rec.get("regime")
+            regime = str(raw_regime) if isinstance(raw_regime, str) and raw_regime else "legacy"
             grouped[(st, side, regime)].append(rec)
 
         k = self.shrinkage_prior_n
@@ -175,7 +177,8 @@ class OnlineSelfReviewEngine:
                 pause_reason=reason,
             )
 
-        # Compute online residual bias (actual_expiration - nbm_mean) per (station, regime)
+        # Compute online residual bias (actual_expiration - raw_nbm_mean) per (station, regime),
+        # deduplicated to one archived forecast per event_id.
         if archive_path is not None and archive_path.exists():
             exp_by_event: dict[str, float] = {}
             for rec in settled:
@@ -187,7 +190,7 @@ class OnlineSelfReviewEngine:
                     except ValueError:
                         continue
 
-            residuals: dict[tuple[str, str], list[float]] = defaultdict(list)
+            latest_arch_by_event: dict[str, dict[str, object]] = {}
             for raw in archive_path.read_text(encoding="utf-8").splitlines():
                 if not raw.strip():
                     continue
@@ -196,19 +199,31 @@ class OnlineSelfReviewEngine:
                 except json.JSONDecodeError:
                     continue
                 ev = str(arch.get("event_id", ""))
-                if ev not in exp_by_event:
-                    continue
+                if ev in exp_by_event:
+                    latest_arch_by_event[ev] = arch
+
+            residuals: dict[tuple[str, str], list[float]] = defaultdict(list)
+            for ev, arch in latest_arch_by_event.items():
                 st = str(arch.get("station_id", "")).upper()
                 nbm_mean = arch.get("nbm_mean")
                 if not st or nbm_mean is None:
                     continue
                 snap = arch.get("feature_snapshot") or {}
+                if not isinstance(snap, dict):
+                    continue
                 base = snap.get("baseline") or {}
+                live = snap.get("live") or {}
                 hrrr_delta = float(base.get("target_value_forecast", 0.0)) - float(
                     base.get("current_value_forecast", 0.0)
                 )
-                regime = classify_weather_regime(hrrr_delta)
-                err = exp_by_event[ev] - float(nbm_mean)
+                recent_vals = live.get("recent_values") or []
+                lag_1 = (
+                    float(live.get("actual_value", 0.0)) - float(recent_vals[-1])
+                    if recent_vals
+                    else 0.0
+                )
+                regime = classify_weather_regime(hrrr_delta, lag_1)
+                err = exp_by_event[ev] - float(str(nbm_mean))
                 if abs(err) <= 10.0:
                     residuals[(st, regime)].append(err)
 

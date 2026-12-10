@@ -195,8 +195,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--execution-style",
         choices=["taker", "maker", "hybrid"],
-        default="taker",
-        help="Execution mode: taker (IOC cross), maker (passive GTC limit), or hybrid (taker then maker).",
+        default=None,
+        help="Execution mode: taker (IOC cross), maker (passive GTC limit), or hybrid (default: maker for live-daemon, taker otherwise).",
     )
     parser.add_argument(
         "--maker-ttl",
@@ -636,11 +636,10 @@ async def run_daily_snipe(
                 logger.info("No open daily events found for %s.", station.series_ticker)
                 return
 
-        rm = shared_risk_manager or RiskManager(limits=config.risk_limits)
+        balance_usd: float | None = None
         if credentials.is_configured:
             try:
-                bal = await adapter.fetch_balance()
-                rm.set_bankroll(float(bal))
+                balance_usd = float(await adapter.fetch_balance())
             except Exception as exc:
                 logger.warning("Balance fetch skipped for %s: %s", station.series_ticker, exc)
 
@@ -705,12 +704,14 @@ async def run_daily_snipe(
                     lbl = f">{rung.threshold:4.0f}°   "
                 bid_s = f"{book.best_bid:5.2f}" if book.best_bid is not None else "    -"
                 ask_s = f"{book.best_ask:5.2f}" if book.best_ask is not None else "    -"
-                sig = edge_calc.evaluate_rung(book, p_mod)
-                if sig is None and config.execution_style in {
-                    ExecutionStyle.MAKER,
-                    ExecutionStyle.HYBRID,
-                }:
+                if config.execution_style == ExecutionStyle.MAKER:
                     sig = edge_calc.evaluate_maker_rung(book, p_mod)
+                elif config.execution_style == ExecutionStyle.TAKER:
+                    sig = edge_calc.evaluate_rung(book, p_mod)
+                else:
+                    sig = edge_calc.evaluate_rung(book, p_mod)
+                    if sig is None:
+                        sig = edge_calc.evaluate_maker_rung(book, p_mod)
                 sig_s = (
                     f"{'MAKE ' if sig.is_maker else ''}{sig.side.value.upper()} "
                     f"+{sig.net_edge:.1%} @ {sig.executable_price:.2f}"
@@ -722,16 +723,31 @@ async def run_daily_snipe(
                     f"{p_mod:5.3f} | {sig_s}"
                 )
 
-            if cancel_resting and not config.is_dry_run:
-                cancelled = await adapter.cancel_all(event_id=event_id)
-                if cancelled:
-                    print(f"Cancelled {cancelled} pre-existing resting order(s) on {event_id}.")
+            local_rm = RiskManager(limits=config.risk_limits)
+            if shared_risk_manager is not None and shared_risk_manager.kill_switch_triggered:
+                local_rm.trigger_kill_switch(
+                    shared_risk_manager.kill_switch_reason or "Portfolio kill switch active"
+                )
+            if balance_usd is not None:
+                local_rm.set_bankroll(balance_usd)
+            if not config.is_dry_run:
+                if cancel_resting:
+                    cancelled = await adapter.cancel_all(event_id=event_id)
+                    if cancelled:
+                        print(f"Cancelled {cancelled} pre-existing resting order(s) on {event_id}.")
+                else:
+                    resting_ord = await adapter.fetch_resting_orders(event_id=event_id)
+                    if resting_ord:
+                        local_rm.seed_existing_positions(event_id, resting_ord)
+                existing_pos = await adapter.fetch_positions(event_id=event_id)
+                if existing_pos:
+                    local_rm.seed_existing_positions(event_id, existing_pos)
 
             # Daily markets stay open all day; use now as open_time so snipe_window doesn't block
             sniper = OpeningQuoteSniper(
                 adapter=adapter,
                 config=config,
-                risk_manager=rm,
+                risk_manager=local_rm,
             )
             sniper.precache_forecast(
                 event_id=event_id,
@@ -747,6 +763,7 @@ async def run_daily_snipe(
                         event_id=event_id,
                         station_id=station.station_id,
                         fills=summary.fills,
+                        regime="daily",
                     )
                 for fill in summary.fills:
                     tag = "PAPER" if fill.is_dry_run else "LIVE"
@@ -841,10 +858,11 @@ async def run_live_snipe(
         if review is None:
             review = OnlineSelfReviewEngine()
             review.refresh(Path("live_trades.jsonl"), Path("live_feature_archive.jsonl"))
+        raw_nbm_mean = nbm_adapter.mean
         bias_shift = review.bias_shift_f(station.station_id, regime)
         if abs(bias_shift) >= 0.05:
             nbm_adapter = GaussianBenchmarkAdapter(
-                mean=round(nbm_adapter.mean + bias_shift, 2),
+                mean=round(raw_nbm_mean + bias_shift, 2),
                 std=nbm_adapter.std,
                 continuity_correction=nbm_adapter.continuity_correction,
                 source_name=nbm_adapter.source_name,
@@ -887,9 +905,17 @@ async def run_live_snipe(
                 settled_by_hour=settled_map,
             )
             if arch_snaps:
-                hist_snaps = [*hist_snaps, *arch_snaps]
-                hist_deltas = [*hist_deltas, *arch_deltas]
-                hist_nbm_means = [*hist_nbm_means, *arch_nbms]
+                # Replace matching calendar hours with real point-in-time archived snapshots
+                merged = {
+                    s.target_time.replace(minute=0, second=0, microsecond=0): (s, d, n)
+                    for s, d, n in zip(hist_snaps, hist_deltas, hist_nbm_means, strict=True)
+                }
+                for s, d, n in zip(arch_snaps, arch_deltas, arch_nbms, strict=True):
+                    merged[s.target_time.replace(minute=0, second=0, microsecond=0)] = (s, d, n)
+                ordered = [merged[k] for k in sorted(merged)]
+                hist_snaps = [x[0] for x in ordered]
+                hist_deltas = [x[1] for x in ordered]
+                hist_nbm_means = [x[2] for x in ordered]
             if len(hist_snaps) < 80:
                 raise RuntimeError(
                     f"Insufficient historical NOAA/METAR samples ({len(hist_snaps)}) for {station.station_id}"
@@ -941,7 +967,7 @@ async def run_live_snipe(
             event_id=event_id,
             station_id=station.station_id,
             snapshot=feature_snap,
-            nbm_mean=nbm_adapter.mean,
+            nbm_mean=raw_nbm_mean,
             nbm_std=nbm_adapter.std,
             distribution=blended_dist,
         )
@@ -1190,9 +1216,9 @@ def main() -> None:
         snipe_window_seconds=snipe_window,
     )
     eff_style = (
-        ExecutionStyle.MAKER
-        if args.command == "live-daemon" and args.execution_style == "taker"
-        else ExecutionStyle(args.execution_style)
+        ExecutionStyle(args.execution_style)
+        if args.execution_style is not None
+        else (ExecutionStyle.MAKER if args.command == "live-daemon" else ExecutionStyle.TAKER)
     )
     config = SniperConfig(
         exchange=ExchangeName.KALSHI if is_kalshi_live_cmd else (

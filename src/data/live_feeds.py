@@ -739,26 +739,19 @@ class PublicNOAAWeatherFeed(DataFeed):
         hrrr_delta = hrrr_baseline.target_value_forecast - hrrr_baseline.current_value_forecast
         hrrr_baseline = hrrr_baseline.model_copy(update={"issued_at": now})
 
-        # Forward-nowcast stale observations (> 5 min old) to eliminate sunrise/sunset lag bias
-        obs_age_min = max(0.0, (now - live_reading.observed_at).total_seconds() / 60.0)
-        if not use_external and obs_age_min > 5.0:
-            lag_rate = (
-                live_reading.actual_value - live_reading.recent_values[-1]
-                if live_reading.recent_values
-                else hrrr_delta
-            )
-            blended_rate = max(-6.0, min(6.0, 0.70 * hrrr_delta + 0.30 * lag_rate))
-            nowcast_shift = max(-3.0, min(3.0, blended_rate * (min(obs_age_min, 60.0) / 60.0)))
-            if abs(nowcast_shift) >= 0.05:
-                live_reading = live_reading.model_copy(
-                    update={"actual_value": round(live_reading.actual_value + nowcast_shift, 2)}
-                )
+        # Scale HRRR hourly trajectory by exact remaining time from observation to settlement
+        # (avoids double-counting when observed_at is mid-hour, and compensates when observed_at < open_hr)
+        rem_hours = max(
+            0.0,
+            min(1.5, (target_time - live_reading.observed_at).total_seconds() / 3600.0),
+        )
+        scaled_hrrr_delta = hrrr_delta * rem_hours
 
-        # Anchor NBM benchmark to expected hourly change from calibrated live Metro Index
+        # Anchor NBM benchmark to expected remaining change from calibrated live Metro Index
         if om_nbm_temp is not None:
-            # Blend spatial NBM level with live-anchored HRRR hourly trajectory for metro indices
+            # Blend spatial NBM level with live-anchored remaining HRRR trajectory for metro indices
             nbm_mean = (
-                round(0.55 * (live_reading.actual_value + hrrr_delta) + 0.45 * om_nbm_temp, 2)
+                round(0.55 * (live_reading.actual_value + scaled_hrrr_delta) + 0.45 * om_nbm_temp, 2)
                 if len(station.index_stations) > 1 and not use_external
                 else om_nbm_temp
             )
@@ -767,7 +760,7 @@ class PublicNOAAWeatherFeed(DataFeed):
             nbm_mean = iem_entry.mean_temp_f
             nbm_std = iem_entry.std_temp_f
         else:
-            nbm_mean = round(live_reading.actual_value + hrrr_delta, 2)
+            nbm_mean = round(live_reading.actual_value + scaled_hrrr_delta, 2)
             nbm_std = 1.5
 
         if hrrr_baseline.covariates.get("solar_flux", 0.0) <= 0.005:
