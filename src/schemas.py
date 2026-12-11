@@ -56,15 +56,48 @@ class OrderStatus(StrEnum):
     DRY_RUN_FILLED = "dry_run_filled"
 
 
+class ContractType(StrEnum):
+    """Supported threshold/bracket contract payoff structures."""
+
+    AT_OR_ABOVE = "at_or_above"
+    AT_OR_BELOW = "at_or_below"
+    BETWEEN = "between"
+
+
+def contract_resolves_yes(
+    contract_type: ContractType,
+    threshold: float,
+    realized_value: float,
+    upper_threshold: float | None = None,
+    tol: float = 1e-9,
+) -> bool:
+    """Return True if a contract settles YES at `realized_value`."""
+    if contract_type == ContractType.AT_OR_ABOVE:
+        return realized_value >= threshold - tol
+    if contract_type == ContractType.AT_OR_BELOW:
+        hi = upper_threshold if upper_threshold is not None else threshold
+        return realized_value <= hi + tol
+    hi = upper_threshold if upper_threshold is not None else threshold
+    return (threshold - tol) <= realized_value <= (hi + tol)
+
+
 class MarketRung(BaseModel):
-    """Metadata for a single threshold rung belonging to a ladder event."""
+    """Metadata for a single threshold or range-bracket rung belonging to a ladder event."""
 
     model_config = ConfigDict(frozen=True)
 
     market_id: str = Field(..., min_length=1, description="Exchange-specific ticker or token ID.")
     event_id: str = Field(..., min_length=1, description="Parent ladder event identifier.")
     exchange: ExchangeName = Field(default=ExchangeName.KALSHI)
-    threshold: float = Field(..., description="Absolute threshold T; pays $1 if outcome >= T.")
+    threshold: float = Field(
+        ...,
+        description="Threshold T (for AT_OR_ABOVE/AT_OR_BELOW) or inclusive lower bound (BETWEEN).",
+    )
+    contract_type: ContractType = Field(default=ContractType.AT_OR_ABOVE)
+    upper_threshold: float | None = Field(
+        default=None,
+        description="Inclusive upper bound for BETWEEN (e.g. 2°F range) or AT_OR_BELOW contracts.",
+    )
     delta_from_spot: float | None = Field(
         default=None,
         description="Optional relative delta k = T - spot_reference at market open.",
@@ -74,10 +107,25 @@ class MarketRung(BaseModel):
     close_time: datetime | None = Field(default=None, description="Scheduled market close (UTC).")
 
     @model_validator(mode="after")
-    def _validate_times(self) -> MarketRung:
+    def _validate_rung(self) -> MarketRung:
         if self.open_time and self.close_time and self.close_time <= self.open_time:
             raise ValueError("close_time must be strictly after open_time")
+        if self.contract_type == ContractType.BETWEEN:
+            if self.upper_threshold is None:
+                raise ValueError("BETWEEN contract requires upper_threshold")
+            if self.upper_threshold < self.threshold:
+                raise ValueError("upper_threshold must be >= threshold for BETWEEN contract")
         return self
+
+    def resolves_yes(self, realized_value: float, tol: float = 1e-9) -> bool:
+        """Return True if this rung/bracket pays $1 at `realized_value`."""
+        return contract_resolves_yes(
+            contract_type=self.contract_type,
+            threshold=self.threshold,
+            realized_value=realized_value,
+            upper_threshold=self.upper_threshold,
+            tol=tol,
+        )
 
 
 class OrderbookLevel(BaseModel):
@@ -90,13 +138,15 @@ class OrderbookLevel(BaseModel):
 
 
 class OrderbookSnapshot(BaseModel):
-    """Point-in-time L2 orderbook snapshot for a single threshold rung."""
+    """Point-in-time L2 orderbook snapshot for a single threshold or bracket rung."""
 
     model_config = ConfigDict(frozen=True)
 
     market_id: str = Field(..., min_length=1)
     event_id: str = Field(..., min_length=1)
     threshold: float
+    contract_type: ContractType = Field(default=ContractType.AT_OR_ABOVE)
+    upper_threshold: float | None = Field(default=None)
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
     bids: list[OrderbookLevel] = Field(
         default_factory=list,
@@ -273,6 +323,65 @@ class ForecastDistribution(BaseModel):
                 return prob
         return None
 
+    def prob_at_or_above_interp(self, threshold: float) -> float:
+        """Return P(Y >= threshold) for any threshold via piecewise-linear interpolation."""
+        exact = self.prob_at_or_above(threshold)
+        if exact is not None:
+            return exact
+        target_delta = threshold - self.reference_value
+        if target_delta <= self.deltas[0]:
+            return 1.0
+        if target_delta >= self.deltas[-1]:
+            return 0.0
+        for i in range(1, len(self.deltas)):
+            d0, d1 = self.deltas[i - 1], self.deltas[i]
+            if d0 <= target_delta <= d1:
+                w = (target_delta - d0) / (d1 - d0)
+                p = self.survival_probs[i - 1] * (1.0 - w) + self.survival_probs[i] * w
+                return max(0.0, min(1.0, p))
+        return 0.0
+
+    def prob_between(
+        self,
+        lower: float,
+        upper: float,
+        integer_step: float = 1.0,
+    ) -> float:
+        """Return P(lower <= Y <= upper) for discrete integer-rounded outcomes (e.g. 2°F bracket).
+
+        For integer outcomes with unit step, `lower <= Y <= upper` is equivalent to
+        `Y >= lower` and `not (Y >= upper + integer_step)`, so:
+            P(lower <= Y <= upper) = S(lower) - S(upper + integer_step)
+        """
+        if upper < lower:
+            raise ValueError(f"upper ({upper}) must be >= lower ({lower})")
+        p_ge_lower = self.prob_at_or_above_interp(lower)
+        p_gt_upper = self.prob_at_or_above_interp(upper + integer_step)
+        return max(0.0, min(1.0, p_ge_lower - p_gt_upper))
+
+    def prob_at_or_below(self, upper: float, integer_step: float = 1.0) -> float:
+        """Return P(Y <= upper) = 1 - P(Y >= upper + integer_step) for discrete outcomes."""
+        return max(0.0, min(1.0, 1.0 - self.prob_at_or_above_interp(upper + integer_step)))
+
+    def prob_for_contract(
+        self,
+        contract_type: ContractType,
+        threshold: float,
+        upper_threshold: float | None = None,
+        integer_step: float = 1.0,
+        exact_grid_only: bool = False,
+    ) -> float | None:
+        """Evaluate model probability for AT_OR_ABOVE, AT_OR_BELOW, or BETWEEN contracts."""
+        if contract_type == ContractType.AT_OR_ABOVE:
+            if exact_grid_only:
+                return self.prob_at_or_above(threshold)
+            return self.prob_at_or_above_interp(threshold)
+        if contract_type == ContractType.AT_OR_BELOW:
+            hi = upper_threshold if upper_threshold is not None else threshold
+            return self.prob_at_or_below(hi, integer_step=integer_step)
+        hi = upper_threshold if upper_threshold is not None else threshold
+        return self.prob_between(threshold, hi, integer_step=integer_step)
+
 
 class RiskLimits(BaseModel):
     """Strict risk guardrails enforced before any order is emitted."""
@@ -290,6 +399,13 @@ class RiskLimits(BaseModel):
     )
     max_notional_per_event_usd: float = Field(
         default=500.0, gt=0.0, description="Maximum dollar capital risked on a single event."
+    )
+    max_event_worst_case_loss_usd: float | None = Field(
+        default=None,
+        gt=0.0,
+        description=(
+            "Optional correlated PMF worst-case loss cap across all open rungs of an event."
+        ),
     )
     daily_max_loss_usd: float = Field(
         default=500.0, gt=0.0, description="Daily max-loss kill switch threshold in USD."
@@ -313,6 +429,10 @@ class RiskLimits(BaseModel):
     )
     min_executable_price: float = Field(default=0.02, ge=0.01, lt=0.50)
     max_executable_price: float = Field(default=0.98, gt=0.50, le=0.99)
+    sweep_l2_depth: bool = Field(
+        default=False,
+        description="Allow EdgeCalculator to walk deeper L2 levels clearing min_net_edge.",
+    )
 
     @model_validator(mode="after")
     def _validate_consistency(self) -> RiskLimits:
@@ -333,19 +453,33 @@ class EdgeSignal(BaseModel):
     event_id: str
     market_id: str
     threshold: float
+    contract_type: ContractType = Field(default=ContractType.AT_OR_ABOVE)
+    upper_threshold: float | None = Field(default=None)
     side: OrderSide
     model_prob: float = Field(..., ge=0.0, le=1.0)
     executable_price: float = Field(
         ...,
         ge=0.0,
         le=1.0,
-        description="YES best ask (for BUY_YES) or YES best bid (for SELL_YES).",
+        description="Executable YES VWAP (best ask for BUY_YES, best bid for SELL_YES).",
     )
+    limit_price: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Worst L2 level price swept (defaults to executable_price for top-of-book).",
+    )
+    levels_swept: int = Field(default=1, ge=1)
     fee_per_contract: float = Field(..., ge=0.0)
     gross_edge: float
     net_edge: float
     available_size: int = Field(..., gt=0)
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+    @property
+    def effective_limit_price(self) -> float:
+        """Limit price to submit on an IOC order covering all swept L2 levels."""
+        return self.limit_price if self.limit_price is not None else self.executable_price
 
     @property
     def contract_cost_usd(self) -> float:
@@ -364,6 +498,8 @@ class OrderRequest(BaseModel):
     event_id: str = Field(..., min_length=1)
     market_id: str = Field(..., min_length=1)
     threshold: float
+    contract_type: ContractType = Field(default=ContractType.AT_OR_ABOVE)
+    upper_threshold: float | None = Field(default=None)
     side: OrderSide
     limit_price: float = Field(
         ...,
@@ -388,6 +524,8 @@ class OrderFill(BaseModel):
     event_id: str
     market_id: str
     threshold: float
+    contract_type: ContractType = Field(default=ContractType.AT_OR_ABOVE)
+    upper_threshold: float | None = Field(default=None)
     side: OrderSide
     status: OrderStatus
     filled_quantity: int = Field(..., ge=0)

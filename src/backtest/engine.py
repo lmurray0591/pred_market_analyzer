@@ -24,6 +24,7 @@ from src.schemas import (
     OrderSide,
     OrderStatus,
     RiskLimits,
+    contract_resolves_yes,
 )
 
 
@@ -98,11 +99,7 @@ class EventDrivenBacktester:
                 if snap.threshold not in opening_mid_by_threshold and snap.midpoint is not None:
                     opening_mid_by_threshold[snap.threshold] = snap.midpoint
 
-                model_prob = forecast.prob_at_or_above(snap.threshold)
-                if model_prob is None:
-                    continue
-
-                signal = self.edge_calculator.evaluate_rung(snap, model_prob)
+                signal = self.edge_calculator.evaluate_rung_contract(snap, forecast)
                 if signal is None:
                     continue
 
@@ -110,6 +107,7 @@ class EventDrivenBacktester:
                     signal=signal,
                     market_open_time=event.open_time,
                     now=snap.timestamp,
+                    distribution=forecast,
                 )
                 if not risk_check.approved:
                     if risk_manager.kill_switch_triggered:
@@ -126,6 +124,8 @@ class EventDrivenBacktester:
                     event_id=event.event_id,
                     market_id=snap.market_id,
                     threshold=snap.threshold,
+                    contract_type=snap.contract_type,
+                    upper_threshold=snap.upper_threshold,
                     side=signal.side,
                     status=OrderStatus.FILLED,
                     filled_quantity=qty,
@@ -136,7 +136,12 @@ class EventDrivenBacktester:
                 )
                 risk_manager.record_fill(fill)
 
-                settled_yes = event.realized_value >= snap.threshold - 1e-9
+                settled_yes = contract_resolves_yes(
+                    contract_type=snap.contract_type,
+                    threshold=snap.threshold,
+                    realized_value=event.realized_value,
+                    upper_threshold=snap.upper_threshold,
+                )
                 payout = 1.0 if settled_yes else 0.0
                 if signal.side == OrderSide.BUY_YES:
                     gross_pnl_per_contract = payout - entry_price
@@ -156,7 +161,7 @@ class EventDrivenBacktester:
                     side=signal.side,
                     quantity=qty,
                     entry_price=entry_price,
-                    model_prob=model_prob,
+                    model_prob=signal.model_prob,
                     perceived_net_edge=signal.net_edge,
                     fee_usd=fee_usd,
                     realized_value=event.realized_value,

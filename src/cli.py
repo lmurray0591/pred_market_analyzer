@@ -5,7 +5,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 
 import numpy as np
 
@@ -16,6 +17,7 @@ from src.backtest.engine import (
 )
 from src.data.features import DisagreementFeatureBuilder
 from src.data.feeds import SyntheticWeatherGenerator
+from src.data.historical import HistoricalDatasetBuilder
 from src.data.live_feeds import PublicNOAAWeatherFeed, resolve_station
 from src.execution.adapter import KalshiAdapter, PaperExchangeAdapter
 from src.execution.edge import EdgeCalculator, KalshiFeeModel
@@ -25,6 +27,11 @@ from src.models.benchmark_feed import GaussianBenchmarkAdapter, NBMStationBullet
 from src.models.ensemble import DEFAULT_ENSEMBLE_WEIGHTS, LogOddsEnsemble, evaluate_calibration
 from src.models.ladder_xgb import LadderXGBModel
 from src.models.nn_model import LadderMLPModel
+from src.models.persistence import (
+    load_station_bundle,
+    save_station_bundle,
+    train_station_bundle,
+)
 from src.schemas import (
     LIVE_TRADING_CONFIRMATION_PHRASE,
     ExchangeName,
@@ -49,7 +56,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "command",
-        choices=["backtest", "snipe-demo", "live-dry-run"],
+        choices=["backtest", "snipe-demo", "live-dry-run", "train-station"],
         default="backtest",
         nargs="?",
         help="Execution workflow to run (default: backtest).",
@@ -135,6 +142,27 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="In live-dry-run, forecast purely from live NOAA NBM + HRRR without demo XGB/MLP.",
+    )
+    parser.add_argument(
+        "--model-dir",
+        default="models",
+        help="Directory for saving/loading trained per-station model bundles (default: models).",
+    )
+    parser.add_argument(
+        "--start-date",
+        default="",
+        help="Historical start date (YYYY-MM-DD) for train-station (default: 90 days ago).",
+    )
+    parser.add_argument(
+        "--end-date",
+        default="",
+        help="Historical end date (YYYY-MM-DD) for train-station (default: yesterday).",
+    )
+    parser.add_argument(
+        "--synthetic",
+        action="store_true",
+        default=False,
+        help="Train station bundle on SyntheticWeatherGenerator instead of live IEM/Open-Meteo.",
     )
     return parser
 
@@ -315,6 +343,63 @@ def _format_prob(val: float | None) -> str:
     return f"{val:6.3f}" if val is not None else "   -  "
 
 
+async def run_train_station(
+    series_or_station: str,
+    start_date_str: str,
+    end_date_str: str,
+    model_dir: str | Path,
+    use_synthetic: bool = False,
+    n_synthetic_events: int = 360,
+) -> None:
+    """Fetch historical (or synthetic) data, train a calibrated StationModelBundle, and save."""
+    station = resolve_station(series_or_station)
+    if use_synthetic:
+        synth = SyntheticWeatherGenerator(station_id=station.station_id, seed=42).generate(
+            n_events=n_synthetic_events
+        )
+        snapshots = synth.snapshots
+        realized_deltas = synth.realized_deltas
+        benchmark_means = synth.benchmark_means
+        benchmark_stds = synth.benchmark_stds
+        data_source = f"synthetic ({len(snapshots)} events)"
+    else:
+        today_utc = datetime.now(UTC).date()
+        end_d = (
+            date.fromisoformat(end_date_str) if end_date_str else (today_utc - timedelta(days=1))
+        )
+        start_d = (
+            date.fromisoformat(start_date_str) if start_date_str else (end_d - timedelta(days=90))
+        )
+        hist_builder = HistoricalDatasetBuilder()
+        dataset = await hist_builder.build(station.station_id, start_date=start_d, end_date=end_d)
+        snapshots = dataset.snapshots
+        realized_deltas = dataset.realized_deltas
+        benchmark_means = dataset.benchmark_means
+        benchmark_stds = dataset.benchmark_stds
+        data_source = f"IEM ASOS + Open-Meteo archive ({start_d} to {end_d}, {len(snapshots)} hrs)"
+
+    bundle = train_station_bundle(
+        station_id=station.station_id,
+        snapshots=snapshots,
+        realized_deltas=realized_deltas,
+        benchmark_means=benchmark_means,
+        benchmark_stds=benchmark_stds,
+    )
+    saved_path = save_station_bundle(bundle, model_dir)
+    print(f"=== Trained Per-Station Model Bundle: {station.station_id} ===")
+    print(f"Source      : {data_source}")
+    print(f"Saved to    : {saved_path}")
+    print(f"XGB Temp    : {bundle.ladder_model.temperature:.3f}")
+    print(f"MLP Epoch   : {bundle.nn_model.best_epoch_}")
+    print(
+        f"OOF Brier   : {bundle.metadata['oof_brier']:.4f} | "
+        f"CRPS: {bundle.metadata['oof_crps']:.4f}"
+    )
+    print(f"Weights     : {bundle.ensemble.weights}")
+    if bundle.ensemble.regime_weights:
+        print(f"Regimes     : {bundle.ensemble.regime_weights}")
+
+
 async def run_live_dry_run(
     series_or_station: str,
     explicit_event_id: str,
@@ -322,6 +407,7 @@ async def run_live_dry_run(
     poll_interval: float,
     benchmark_only: bool,
     config: SniperConfig,
+    model_dir: str | Path = "models",
 ) -> None:
     """Run OpeningQuoteSniper in DRY-RUN against live public NOAA + Kalshi orderbook feeds."""
     if not config.is_dry_run:
@@ -366,9 +452,9 @@ async def run_live_dry_run(
         feat_vec = builder.transform_one(feature_snap)
         feat_dict = builder.to_feature_dict(feature_snap)
 
-        # Align model delta grid directly to the live Kalshi event's rung thresholds
-        ref_val = float(round(feature_snap.live.actual_value))
-        live_deltas = [round(r.threshold - ref_val, 4) for r in rungs]
+        # Preserve full T-group precision on live.actual_value; map exact deltas to Kalshi strikes
+        ref_val = float(feature_snap.live.actual_value)
+        live_deltas = [float(r.threshold - ref_val) for r in rungs]
 
         dist_nbm = nbm_adapter.to_distribution(
             event_id=event_id,
@@ -396,31 +482,57 @@ async def run_live_dry_run(
             )
             mode_label = "LIVE NOAA (HRRR Disagreement + NBM Log-Odds)"
         else:
-            # Demo-calibrated Ladder XGB + PyTorch MLP blended with LIVE NOAA NBM
-            synth = SyntheticWeatherGenerator(station_id=station.station_id, seed=42).generate(
-                n_events=220
-            )
-            X_train = builder.transform_batch(synth.snapshots)
-            y_train = synth.realized_deltas
+            trained_bundle = None
+            try:
+                trained_bundle = load_station_bundle(station.station_id, model_dir)
+            except FileNotFoundError:
+                trained_bundle = None
 
-            ladder_model = LadderXGBModel(
-                deltas=live_deltas, xgb_params={"n_estimators": 50, "max_depth": 3}
-            ).fit(X_train, y_train)
-            nn_model = LadderMLPModel(deltas=live_deltas, epochs=25, batch_size=32).fit(
-                X_train, y_train
-            )
+            if trained_bundle is not None:
+                blended_dist, dist_ladder, dist_nn, dist_nbm = (
+                    trained_bundle.predict_for_snapshot(
+                        snapshot=feature_snap,
+                        target_deltas=live_deltas,
+                        benchmark_adapter=nbm_adapter,
+                        builder=builder,
+                    )
+                )
+                regime = "day" if feat_dict.get("is_daytime", 0.0) >= 0.5 else "night"
+                mode_label = (
+                    f"TRAINED {station.station_id} BUNDLE ({regime.upper()} REGIME) + LIVE NBM"
+                )
+            else:
+                logger.warning(
+                    "No trained bundle found for %s in %s; falling back to demo synthetic fit. "
+                    "Run `pred-market-sniper train-station --series %s` to train on real data.",
+                    station.station_id,
+                    model_dir,
+                    station.station_id,
+                )
+                synth = SyntheticWeatherGenerator(station_id=station.station_id, seed=42).generate(
+                    n_events=220
+                )
+                X_train = builder.transform_batch(synth.snapshots)
+                y_train = synth.realized_deltas
 
-            dist_ladder = ladder_model.predict_distribution(
-                feat_vec, event_id=event_id, reference_value=ref_val
-            )
-            dist_nn = nn_model.predict_distribution(
-                feat_vec, event_id=event_id, reference_value=ref_val
-            )
-            ensemble = LogOddsEnsemble(weights=DEFAULT_ENSEMBLE_WEIGHTS)
-            blended_dist = ensemble.blend_distributions(
-                {"ladder": dist_ladder, "nn": dist_nn, "benchmark": dist_nbm}
-            )
-            mode_label = "LIVE NOAA DATA + DEMO-FITTED XGB/MLP + LIVE NBM LOG-ODDS"
+                ladder_model = LadderXGBModel(
+                    deltas=live_deltas, xgb_params={"n_estimators": 50, "max_depth": 3}
+                ).fit(X_train, y_train)
+                nn_model = LadderMLPModel(deltas=live_deltas, epochs=25, batch_size=32).fit(
+                    X_train, y_train
+                )
+
+                dist_ladder = ladder_model.predict_distribution(
+                    feat_vec, event_id=event_id, reference_value=ref_val
+                )
+                dist_nn = nn_model.predict_distribution(
+                    feat_vec, event_id=event_id, reference_value=ref_val
+                )
+                ensemble = LogOddsEnsemble(weights=DEFAULT_ENSEMBLE_WEIGHTS)
+                blended_dist = ensemble.blend_distributions(
+                    {"ladder": dist_ladder, "nn": dist_nn, "benchmark": dist_nbm}
+                )
+                mode_label = "LIVE NOAA DATA + DEMO-FITTED XGB/MLP + LIVE NBM LOG-ODDS"
 
         print(f"=== Live Public Market & NOAA Feed Dry-Run ({mode_label}) ===")
         print(
@@ -540,6 +652,17 @@ def main() -> None:
         run_synthetic_backtest(n_events=args.events, risk_limits=limits)
     elif args.command == "snipe-demo":
         asyncio.run(run_snipe_demo(config))
+    elif args.command == "train-station":
+        asyncio.run(
+            run_train_station(
+                series_or_station=args.series,
+                start_date_str=args.start_date,
+                end_date_str=args.end_date,
+                model_dir=args.model_dir,
+                use_synthetic=args.synthetic,
+                n_synthetic_events=args.events,
+            )
+        )
     else:
         asyncio.run(
             run_live_dry_run(
@@ -549,6 +672,7 @@ def main() -> None:
                 poll_interval=args.poll_interval,
                 benchmark_only=args.benchmark_only,
                 config=config,
+                model_dir=args.model_dir,
             )
         )
 

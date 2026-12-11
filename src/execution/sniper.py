@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 
 import numpy as np
 
+from src.data.features import LiveSensorReading
 from src.execution.adapter import ExchangeAdapter
 from src.execution.edge import EdgeCalculator
 from src.execution.risk import RiskCheckResult, RiskManager
@@ -41,6 +42,8 @@ class CachedEventForecast:
     rungs: tuple[MarketRung, ...]
     distribution: ForecastDistribution
     cached_at: datetime
+    observation_time: datetime | None = None
+    live_temp_f: float | None = None
 
 
 @dataclass(frozen=True)
@@ -130,6 +133,8 @@ class OpeningQuoteSniper:
         rungs: list[MarketRung],
         open_time: datetime,
         distribution: ForecastDistribution,
+        observation_time: datetime | None = None,
+        live_temp_f: float | None = None,
     ) -> CachedEventForecast:
         """Cache a pre-computed ForecastDistribution ahead of market open."""
         if distribution.event_id != event_id:
@@ -142,6 +147,8 @@ class OpeningQuoteSniper:
             rungs=tuple(sorted(rungs, key=lambda r: r.threshold)),
             distribution=distribution,
             cached_at=self._clock(),
+            observation_time=observation_time,
+            live_temp_f=live_temp_f,
         )
         self._forecast_cache[event_id] = entry
         logger.info(
@@ -152,6 +159,57 @@ class OpeningQuoteSniper:
             self.config.is_dry_run,
         )
         return entry
+
+    def invalidate_forecast(self, event_id: str) -> bool:
+        """Remove a stale cached forecast (e.g., when a late :55 METAR or SPECI arrives)."""
+        return self._forecast_cache.pop(event_id, None) is not None
+
+    async def refresh_if_newer_observation(
+        self,
+        event_id: str,
+        new_reading: LiveSensorReading,
+        forecast_factory: Callable[[LiveSensorReading], ForecastDistribution],
+        min_temp_delta_f: float = 0.3,
+    ) -> bool:
+        """Atomically refresh a cached forecast if a newer 5-min ASOS / SPECI reading arrives.
+
+        Triggers refresh when `new_reading.observed_at` is strictly newer than the cached
+        `observation_time` AND either no previous temperature was cached or the temperature
+        shifted by at least `min_temp_delta_f` (or `min_temp_delta_f <= 0`).
+        """
+        async with self._inflight_lock:
+            cached = self._forecast_cache.get(event_id)
+            if cached is None:
+                return False
+            if (
+                cached.observation_time is not None
+                and new_reading.observed_at <= cached.observation_time
+            ):
+                return False
+            if (
+                cached.live_temp_f is not None
+                and min_temp_delta_f > 0.0
+                and abs(new_reading.actual_value - cached.live_temp_f) < min_temp_delta_f - 1e-9
+            ):
+                return False
+
+            updated_dist = forecast_factory(new_reading)
+            self._forecast_cache[event_id] = CachedEventForecast(
+                event_id=cached.event_id,
+                open_time=cached.open_time,
+                rungs=cached.rungs,
+                distribution=updated_dist,
+                cached_at=self._clock(),
+                observation_time=new_reading.observed_at,
+                live_temp_f=new_reading.actual_value,
+            )
+            logger.info(
+                "Refreshed cached forecast for %s on newer observation %s (%.2f°F)",
+                event_id,
+                new_reading.observed_at.isoformat(),
+                new_reading.actual_value,
+            )
+            return True
 
     def precache_from_pipeline(
         self,
@@ -243,21 +301,7 @@ class OpeningQuoteSniper:
             self._decisions.append(decision)
             return decision
 
-        model_prob = cached.distribution.prob_at_or_above(snapshot.threshold)
-        if model_prob is None:
-            decision = SniperDecision(
-                event_id=snapshot.event_id,
-                market_id=snapshot.market_id,
-                threshold=snapshot.threshold,
-                signal=None,
-                risk_result=None,
-                fill=None,
-                reason=f"Threshold {snapshot.threshold} not present in cached delta ladder",
-            )
-            self._decisions.append(decision)
-            return decision
-
-        signal = self.edge_calculator.evaluate_rung(snapshot, model_prob)
+        signal = self.edge_calculator.evaluate_rung_contract(snapshot, cached.distribution)
         if signal is None:
             decision = SniperDecision(
                 event_id=snapshot.event_id,
@@ -266,7 +310,7 @@ class OpeningQuoteSniper:
                 signal=None,
                 risk_result=None,
                 fill=None,
-                reason="Executable net edge below threshold or invalid book",
+                reason="Executable net edge below threshold, invalid book, or unmatched strike",
             )
             self._decisions.append(decision)
             return decision
@@ -277,6 +321,7 @@ class OpeningQuoteSniper:
                 signal=signal,
                 market_open_time=cached.open_time,
                 now=now,
+                distribution=cached.distribution,
             )
             if not risk_res.approved:
                 decision = SniperDecision(
@@ -296,8 +341,10 @@ class OpeningQuoteSniper:
                 event_id=signal.event_id,
                 market_id=signal.market_id,
                 threshold=signal.threshold,
+                contract_type=signal.contract_type,
+                upper_threshold=signal.upper_threshold,
                 side=signal.side,
-                limit_price=signal.executable_price,
+                limit_price=signal.effective_limit_price,
                 quantity=risk_res.approved_quantity,
                 order_type=self.config.order_type,
                 expected_net_edge=signal.net_edge,

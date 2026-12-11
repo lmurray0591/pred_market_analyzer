@@ -19,7 +19,12 @@ from datetime import UTC, datetime
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
-from src.data.features import BaselineForecast, FeatureSnapshot, LiveSensorReading
+from src.data.features import (
+    BaselineForecast,
+    FeatureSnapshot,
+    LiveSensorReading,
+    wind_speed_dir_to_uv,
+)
 from src.data.feeds import DataFeed, METARParser, celsius_to_fahrenheit
 from src.models.benchmark_feed import GaussianBenchmarkAdapter, NBMHourlyEntry
 
@@ -28,6 +33,17 @@ logger = logging.getLogger(__name__)
 AWC_METAR_URL = "https://aviationweather.gov/api/data/metar"
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 IEM_MOS_URL = "https://mesonet.agron.iastate.edu/api/1/mos.json"
+IEM_CURRENT_URL = "https://mesonet.agron.iastate.edu/json/current.py"
+
+IEM_STATION_NETWORKS: dict[str, str] = {
+    "KLAX": "CA_ASOS",
+    "KNYC": "NY_ASOS",
+    "KORD": "IL_ASOS",
+    "KMIA": "FL_ASOS",
+    "KAUS": "TX_ASOS",
+    "KDCA": "VA_ASOS",
+    "KBOS": "MA_ASOS",
+}
 
 DEFAULT_HTTP_HEADERS = {"User-Agent": "pred-market-analyzer/0.1 (probabilistic-research)"}
 
@@ -175,6 +191,15 @@ class AviationWeatherMETARClient:
                 return _parse_iso_utc(report).timestamp()
             return 0.0
 
+        def _record_pressure_hpa(rec: dict[str, object]) -> float | None:
+            altim = rec.get("altim")
+            if isinstance(altim, (int, float)) and float(altim) > 500.0:
+                return round(float(altim), 2)
+            raw_str = rec.get("rawOb")
+            if isinstance(raw_str, str) and raw_str.strip():
+                return METARParser.parse_pressure_hpa(raw_str)
+            return None
+
         ordered = sorted(records, key=_obs_ts)
         latest = ordered[-1]
 
@@ -189,6 +214,27 @@ class AviationWeatherMETARClient:
             datetime.fromtimestamp(observed_ts, tz=UTC) if observed_ts > 0 else datetime.now(UTC)
         )
 
+        # Compute 3-hour barometric tendency from historical METAR window if available
+        latest_pres = _record_pressure_hpa(latest)
+        pressure_tendency_3h: float | None = None
+        if latest_pres is not None and observed_ts > 0 and len(ordered) >= 2:
+            target_prior_ts = observed_ts - 3.0 * 3600.0
+            best_prior_pres: float | None = None
+            best_prior_diff = float("inf")
+            for rec in ordered[:-1]:
+                rec_ts = _obs_ts(rec)
+                if rec_ts <= 0 or (observed_ts - rec_ts) < 1800.0:
+                    continue
+                p_val = _record_pressure_hpa(rec)
+                if p_val is None:
+                    continue
+                diff = abs(rec_ts - target_prior_ts)
+                if diff < best_prior_diff:
+                    best_prior_diff = diff
+                    best_prior_pres = p_val
+            if best_prior_pres is not None:
+                pressure_tendency_3h = round(latest_pres - best_prior_pres, 2)
+
         # Prefer high-precision METAR rawOb T-group when available
         raw_ob = latest.get("rawOb")
         if isinstance(raw_ob, str) and raw_ob.strip():
@@ -198,6 +244,7 @@ class AviationWeatherMETARClient:
                     station_id=station_id,
                     observed_at=observed_at,
                     recent_values=recent_temps_f[-4:],
+                    pressure_tendency_3h=pressure_tendency_3h,
                 )
             except ValueError:
                 pass
@@ -207,6 +254,10 @@ class AviationWeatherMETARClient:
             raise ValueError(f"METAR record missing numeric temp for {station_id}: {latest}")
         dewp_c = latest.get("dewp")
         wspd = latest.get("wspd")
+        wdir = latest.get("wdir")
+        wind_kt = float(wspd) if isinstance(wspd, (int, float)) else 0.0
+        wind_dir = float(wdir) if isinstance(wdir, (int, float)) else None
+        wind_u, wind_v = wind_speed_dir_to_uv(wind_kt, wind_dir)
         clouds_raw = latest.get("clouds")
         cloud_frac = _cloud_fraction_from_awc(clouds_raw if isinstance(clouds_raw, list) else None)
 
@@ -222,8 +273,14 @@ class AviationWeatherMETARClient:
                     if isinstance(dewp_c, (int, float))
                     else round(celsius_to_fahrenheit(float(temp_c)) - 10.0, 2)
                 ),
-                "wind_speed": float(wspd) if isinstance(wspd, (int, float)) else 0.0,
+                "wind_speed": wind_kt,
+                "wind_u": wind_u,
+                "wind_v": wind_v,
                 "solar_flux": max(0.0, 1.0 - cloud_frac),
+                "pressure_hpa": latest_pres if latest_pres is not None else 1013.25,
+                "pressure_tendency_3h": (
+                    pressure_tendency_3h if pressure_tendency_3h is not None else 0.0
+                ),
             },
         )
 
@@ -251,7 +308,10 @@ class OpenMeteoNOAAModelClient:
         params = {
             "latitude": f"{station.latitude:.4f}",
             "longitude": f"{station.longitude:.4f}",
-            "hourly": "temperature_2m,cloud_cover,dew_point_2m,wind_speed_10m,shortwave_radiation",
+            "hourly": (
+                "temperature_2m,cloud_cover,dew_point_2m,wind_speed_10m,"
+                "wind_direction_10m,shortwave_radiation,pressure_msl"
+            ),
             "models": "ncep_hrrr_conus,ncep_nbm_conus",
             "temperature_unit": "fahrenheit",
             "wind_speed_unit": "kn",
@@ -315,23 +375,71 @@ class OpenMeteoNOAAModelClient:
         curr_idx = cls._nearest_valid_index(times, hrrr_temps, current_time)
         targ_idx = cls._nearest_valid_index(times, hrrr_temps, target_time)
 
-        def _get_series_val(key: str, idx: int, default: float = 0.0, scale: float = 1.0) -> float:
-            series = hourly.get(key)
-            if isinstance(series, list) and idx < len(series) and series[idx] is not None:
-                return float(series[idx]) * scale
+        def _get_series_val(
+            keys: tuple[str, ...], idx: int, default: float = 0.0, scale: float = 1.0
+        ) -> float:
+            for key in keys:
+                series = hourly.get(key)
+                if isinstance(series, list) and idx < len(series) and series[idx] is not None:
+                    return float(series[idx]) * scale
             return default
+
+        def _get_optional_val(keys: tuple[str, ...], idx: int) -> float | None:
+            for key in keys:
+                series = hourly.get(key)
+                if isinstance(series, list) and idx < len(series) and series[idx] is not None:
+                    return float(series[idx])
+            return None
+
+        def _extract_covariates(idx: int, ref_temp: float) -> dict[str, float]:
+            cloud_frac = _get_series_val(
+                ("cloud_cover_ncep_hrrr_conus", "cloud_cover"), idx, 0.0, scale=0.01
+            )
+            dewpoint = _get_series_val(
+                ("dew_point_2m_ncep_hrrr_conus", "dew_point_2m"),
+                idx,
+                default=ref_temp - 10.0,
+            )
+            wind_kt = _get_series_val(
+                ("wind_speed_10m_ncep_hrrr_conus", "wind_speed_10m"), idx, 0.0
+            )
+            wind_dir = _get_optional_val(
+                ("wind_direction_10m_ncep_hrrr_conus", "wind_direction_10m"), idx
+            )
+            wind_u, wind_v = wind_speed_dir_to_uv(wind_kt, wind_dir)
+            solar_wm2 = _get_series_val(
+                ("shortwave_radiation_ncep_hrrr_conus", "shortwave_radiation"), idx, 0.0
+            )
+            solar_flux = (
+                min(1.0, max(0.0, solar_wm2 / 900.0))
+                if solar_wm2 > 0
+                else max(0.0, 1.0 - cloud_frac)
+            )
+            pressure_hpa = _get_series_val(
+                (
+                    "pressure_msl_ncep_hrrr_conus",
+                    "surface_pressure_ncep_hrrr_conus",
+                    "pressure_msl",
+                    "surface_pressure",
+                ),
+                idx,
+                default=1013.25,
+            )
+            return {
+                "cloud_cover": round(cloud_frac, 3),
+                "dewpoint": round(dewpoint, 2),
+                "wind_speed": round(wind_kt, 2),
+                "wind_u": wind_u,
+                "wind_v": wind_v,
+                "solar_flux": round(solar_flux, 3),
+                "pressure_hpa": round(pressure_hpa, 2),
+            }
 
         hrrr_curr_temp = float(hrrr_temps[curr_idx])
         hrrr_targ_temp = float(hrrr_temps[targ_idx])
 
-        cloud_frac = _get_series_val("cloud_cover_ncep_hrrr_conus", curr_idx, 0.0, scale=0.01)
-        dewpoint = _get_series_val(
-            "dew_point_2m_ncep_hrrr_conus", curr_idx, default=hrrr_curr_temp - 10.0
-        )
-        wind_kt = _get_series_val("wind_speed_10m_ncep_hrrr_conus", curr_idx, 0.0)
-        # Normalize shortwave radiation (W/m^2) into [0, 1] solar_flux scale matching METAR parser
-        solar_wm2 = _get_series_val("shortwave_radiation_ncep_hrrr_conus", curr_idx, 0.0)
-        solar_flux = min(1.0, max(0.0, solar_wm2 / 900.0)) if solar_wm2 > 0 else max(0.0, 1.0 - cloud_frac)
+        curr_covariates = _extract_covariates(curr_idx, hrrr_curr_temp)
+        targ_covariates = _extract_covariates(targ_idx, hrrr_targ_temp)
 
         baseline = BaselineForecast(
             source="noaa_hrrr_conus",
@@ -339,12 +447,8 @@ class OpenMeteoNOAAModelClient:
             current_value_forecast=round(hrrr_curr_temp, 2),
             target_value_forecast=round(hrrr_targ_temp, 2),
             forecast_std=1.0,
-            covariates={
-                "cloud_cover": round(cloud_frac, 3),
-                "dewpoint": round(dewpoint, 2),
-                "wind_speed": round(wind_kt, 2),
-                "solar_flux": round(solar_flux, 3),
-            },
+            covariates=curr_covariates,
+            target_covariates=targ_covariates,
         )
 
         nbm_target_temp: float | None = None
@@ -501,6 +605,8 @@ class PublicNOAAWeatherFeed(DataFeed):
             event_id=event_id,
             station_id=station.station_id,
             target_time=target_time,
+            latitude=station.latitude,
+            longitude=station.longitude,
             baseline=hrrr_baseline,
             live=live_reading,
         )
@@ -521,3 +627,110 @@ class PublicNOAAWeatherFeed(DataFeed):
             target_time=target_time,
         )
         return snapshot
+
+
+class IEMFiveMinuteASOSClient:
+    """Async client for intra-hour 5-minute ASOS & SPECI observations via IEM current.py."""
+
+    def __init__(
+        self,
+        client: httpx.AsyncClient | None = None,
+        base_url: str = IEM_CURRENT_URL,
+        timeout: float = 10.0,
+    ) -> None:
+        self._external_client = client
+        self.base_url = base_url
+        self.timeout = timeout
+
+    @staticmethod
+    def _iem_station_and_network(station_id: str, network: str | None = None) -> tuple[str, str]:
+        code = station_id.strip().upper()
+        net = network or IEM_STATION_NETWORKS.get(code, "")
+        short = code[1:] if len(code) == 4 and code.startswith("K") else code
+        return short, net
+
+    async def fetch_latest(
+        self,
+        station_id: str,
+        network: str | None = None,
+        recent_values: list[float] | None = None,
+    ) -> LiveSensorReading:
+        """Fetch latest 5-minute ASOS / SPECI observation for `station_id`."""
+        short_id, resolved_net = self._iem_station_and_network(station_id, network)
+        params = {"station": short_id}
+        if resolved_net:
+            params["network"] = resolved_net
+        if self._external_client is not None:
+            resp = await self._external_client.get(self.base_url, params=params)
+        else:
+            async with httpx.AsyncClient(
+                timeout=self.timeout, headers=DEFAULT_HTTP_HEADERS
+            ) as client:
+                resp = await client.get(self.base_url, params=params)
+        resp.raise_for_status()
+        return self.parse_iem_current_payload(
+            resp.json(),
+            station_id=station_id.strip().upper(),
+            recent_values=recent_values,
+        )
+
+    @classmethod
+    def parse_iem_current_payload(
+        cls,
+        payload: dict[str, object],
+        station_id: str,
+        recent_values: list[float] | None = None,
+    ) -> LiveSensorReading:
+        """Parse IEM `current.py` JSON into a LiveSensorReading, preferring raw METAR/SPECI."""
+        last_ob = payload.get("last_ob")
+        ob = last_ob if isinstance(last_ob, dict) else payload
+
+        utc_valid = ob.get("utc_valid") or ob.get("valid")
+        observed_at = (
+            _parse_iso_utc(str(utc_valid)) if isinstance(utc_valid, str) else datetime.now(UTC)
+        )
+
+        raw_str = ob.get("raw") or ob.get("metar")
+        if isinstance(raw_str, str) and raw_str.strip():
+            try:
+                return METARParser.parse_reading(
+                    raw_str,
+                    station_id=station_id,
+                    observed_at=observed_at,
+                    recent_values=recent_values,
+                )
+            except ValueError:
+                pass
+
+        tmpf = ob.get("airtemp[F]") or ob.get("tmpf")
+        if not isinstance(tmpf, (int, float)):
+            raise ValueError(f"IEM current payload missing temperature for {station_id}: {ob}")
+        dwpf = ob.get("dewpointtemp[F]") or ob.get("dwpf")
+        sknt = ob.get("windspeed[kt]") or ob.get("sknt") or 0.0
+        drct = ob.get("winddirection[deg]") or ob.get("drct")
+        wind_kt = float(sknt) if isinstance(sknt, (int, float)) else 0.0
+        wind_dir = float(drct) if isinstance(drct, (int, float)) else None
+        wind_u, wind_v = wind_speed_dir_to_uv(wind_kt, wind_dir)
+        pres = ob.get("mslp[mb]") or ob.get("pres[mb]")
+        pressure_hpa = float(pres) if isinstance(pres, (int, float)) else 1013.25
+
+        return LiveSensorReading(
+            station_id=station_id,
+            observed_at=observed_at,
+            actual_value=round(float(tmpf), 2),
+            recent_values=list(recent_values or []),
+            covariates={
+                "cloud_cover": 0.0,
+                "dewpoint": (
+                    round(float(dwpf), 2)
+                    if isinstance(dwpf, (int, float))
+                    else round(float(tmpf) - 10.0, 2)
+                ),
+                "wind_speed": round(wind_kt, 2),
+                "wind_u": wind_u,
+                "wind_v": wind_v,
+                "solar_flux": 1.0,
+                "pressure_hpa": round(pressure_hpa, 2),
+                "pressure_tendency_3h": 0.0,
+            },
+        )

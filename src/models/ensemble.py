@@ -46,27 +46,48 @@ class LogOddsEnsemble:
         self,
         weights: Mapping[str, float] | None = None,
         eps: float = 1e-6,
+        regime_weights: Mapping[str, Mapping[str, float]] | None = None,
     ) -> None:
-        resolved = dict(DEFAULT_ENSEMBLE_WEIGHTS if weights is None else weights)
+        resolved = self._validate_weights(
+            DEFAULT_ENSEMBLE_WEIGHTS if weights is None else weights
+        )
+        if not (0.0 < eps < 0.1):
+            raise ValueError("eps must be in (0, 0.1)")
+        self.weights: dict[str, float] = resolved
+        self.eps = float(eps)
+        self.regime_weights: dict[str, dict[str, float]] = {}
+        if regime_weights:
+            for regime_name, w_map in regime_weights.items():
+                self.regime_weights[str(regime_name)] = self._validate_weights(w_map)
+
+    @staticmethod
+    def _validate_weights(weights: Mapping[str, float]) -> dict[str, float]:
+        resolved = {str(k): float(v) for k, v in weights.items()}
         if not resolved:
             raise ValueError("Ensemble weights mapping must not be empty")
         if any(w < 0.0 for w in resolved.values()):
             raise ValueError("All ensemble weights must be non-negative")
         if sum(resolved.values()) <= 0.0:
             raise ValueError("Sum of ensemble weights must be strictly positive")
-        if not (0.0 < eps < 0.1):
-            raise ValueError("eps must be in (0, 0.1)")
-        self.weights: dict[str, float] = {k: float(v) for k, v in resolved.items()}
-        self.eps = float(eps)
+        return resolved
 
-    def blend_pmfs(self, component_pmfs: Mapping[str, np.ndarray]) -> np.ndarray:
-        """Blend (M+1)-bin PMF arrays (1D or 2D batch) using log-linear pooling with log-Z scaling."""
-        missing = [name for name in self.weights if name not in component_pmfs]
+    def weights_for_regime(self, regime: str | None = None) -> dict[str, float]:
+        """Return active weight mapping for `regime`, falling back to global `self.weights`."""
+        if regime is not None and regime in self.regime_weights:
+            return dict(self.regime_weights[regime])
+        return dict(self.weights)
+
+    def _blend_pmfs_with_weights(
+        self,
+        component_pmfs: Mapping[str, np.ndarray],
+        active_weights: Mapping[str, float],
+    ) -> np.ndarray:
+        missing = [name for name in active_weights if name not in component_pmfs]
         if missing:
             raise KeyError(f"Missing component distributions for ensemble weights: {missing}")
 
         weighted_log_p: np.ndarray | None = None
-        for name, weight in self.weights.items():
+        for name, weight in active_weights.items():
             if weight == 0.0:
                 continue
             pmf = np.asarray(component_pmfs[name], dtype=np.float64)
@@ -84,10 +105,44 @@ class LogOddsEnsemble:
         blended_pmf = blended_pmf / np.sum(blended_pmf, axis=-1, keepdims=True)
         return blended_pmf
 
+    def blend_pmfs(
+        self,
+        component_pmfs: Mapping[str, np.ndarray],
+        regime: str | None = None,
+        regimes: Sequence[str] | np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Blend (M+1)-bin PMF arrays (1D or 2D batch) using log-linear pooling with log-Z scaling.
+
+        Optionally applies regime-conditional weights via either a single `regime` string or a
+        per-sample `regimes` sequence matching the batch dimension.
+        """
+        if regimes is not None and self.regime_weights:
+            regime_arr = np.asarray(regimes, dtype=object)
+            sample_pmf = np.asarray(next(iter(component_pmfs.values())), dtype=np.float64)
+            if sample_pmf.ndim != 2 or len(regime_arr) != sample_pmf.shape[0]:
+                raise ValueError(
+                    "Per-sample regimes requires 2D batch PMFs with matching row count"
+                )
+            out = np.empty_like(sample_pmf, dtype=np.float64)
+            for label in dict.fromkeys(regime_arr.tolist()):
+                mask = regime_arr == label
+                sub = {
+                    name: np.asarray(arr, dtype=np.float64)[mask]
+                    for name, arr in component_pmfs.items()
+                }
+                out[mask] = self._blend_pmfs_with_weights(
+                    sub, self.weights_for_regime(str(label))
+                )
+            return out
+
+        return self._blend_pmfs_with_weights(component_pmfs, self.weights_for_regime(regime))
+
     def blend_survival_arrays(
         self,
         component_survivals: Mapping[str, np.ndarray],
         enforce_monotone: bool = True,
+        regime: str | None = None,
+        regimes: Sequence[str] | np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Blend survival arrays P(Delta >= k) of shape (M,) or (N, M).
 
@@ -99,7 +154,7 @@ class LogOddsEnsemble:
             name: survival_to_pmf(arr, enforce_monotone=enforce_monotone)
             for name, arr in component_survivals.items()
         }
-        blended_pmf = self.blend_pmfs(component_pmfs)
+        blended_pmf = self.blend_pmfs(component_pmfs, regime=regime, regimes=regimes)
         blended_survival = pmf_to_survival(blended_pmf)
         return blended_survival, blended_pmf
 
@@ -108,9 +163,11 @@ class LogOddsEnsemble:
         distributions: Mapping[str, ForecastDistribution],
         source: str = "log_odds_ensemble",
         generated_at: datetime | None = None,
+        regime: str | None = None,
     ) -> ForecastDistribution:
         """Blend validated ForecastDistribution objects sharing an event and delta ladder."""
-        missing = [name for name in self.weights if name not in distributions]
+        active_weights = self.weights_for_regime(regime)
+        missing = [name for name in active_weights if name not in distributions]
         if missing:
             raise KeyError(f"Missing component ForecastDistributions: {missing}")
 
@@ -131,8 +188,11 @@ class LogOddsEnsemble:
                     f"{dist.reference_value} != {first.reference_value}"
                 )
 
-        pmfs = {name: np.asarray(dist.pmf_probs, dtype=np.float64) for name, dist in distributions.items()}
-        blended_pmf = self.blend_pmfs(pmfs)
+        pmfs = {
+            name: np.asarray(dist.pmf_probs, dtype=np.float64)
+            for name, dist in distributions.items()
+        }
+        blended_pmf = self.blend_pmfs(pmfs, regime=regime)
         blended_survival = pmf_to_survival(blended_pmf)
 
         return ForecastDistribution(
@@ -143,7 +203,11 @@ class LogOddsEnsemble:
             survival_probs=blended_survival.tolist(),
             pmf_probs=blended_pmf.tolist(),
             generated_at=generated_at or datetime.now(UTC),
-            metadata={"weights": dict(self.weights), "eps": self.eps},
+            metadata={
+                "weights": dict(active_weights),
+                "regime": regime,
+                "eps": self.eps,
+            },
         )
 
     @staticmethod
@@ -165,31 +229,16 @@ class LogOddsEnsemble:
         return float(expit(total_logit))
 
     @classmethod
-    def fit_weights(
+    def _optimize_weight_vector(
         cls,
-        component_survivals: Mapping[str, np.ndarray],
-        deltas: Sequence[float] | np.ndarray,
-        realized_deltas: np.ndarray,
-        objective: str = "crps",
-        eps: float = 1e-6,
-        max_weight: float = 2.0,
-    ) -> LogOddsEnsemble:
-        """Optimize ensemble weights (w_1, ..., w_K) on out-of-fold validation predictions.
-
-        Note: weights are NOT forced to sum to 1, allowing the log-odds pool to simultaneously
-        perform temperature calibration (matching the Substack's 0.375 + 0.50 + 0.115 = 0.99).
-        """
-        names = list(component_survivals.keys())
-        if not names:
-            raise ValueError("component_survivals must not be empty")
-
-        component_pmfs = {
-            name: survival_to_pmf(arr, enforce_monotone=True)
-            for name, arr in component_survivals.items()
-        }
-        deltas_arr = np.asarray(deltas, dtype=np.float64)
-        y_arr = np.asarray(realized_deltas, dtype=np.float64)
-
+        component_pmfs: Mapping[str, np.ndarray],
+        names: list[str],
+        deltas_arr: np.ndarray,
+        y_arr: np.ndarray,
+        objective: str,
+        eps: float,
+        max_weight: float,
+    ) -> dict[str, float]:
         def _loss(w_vec: np.ndarray) -> float:
             if np.sum(w_vec) <= 1e-8:
                 return 1e6
@@ -203,7 +252,9 @@ class LogOddsEnsemble:
                 return score
             if objective == "log_loss":
                 return multiclass_log_loss(pmf, deltas_arr, y_arr, eps=eps)
-            raise ValueError(f"Unsupported objective '{objective}'; use 'crps', 'brier', or 'log_loss'")
+            raise ValueError(
+                f"Unsupported objective '{objective}'; use 'crps', 'brier', or 'log_loss'"
+            )
 
         init = np.full(len(names), 1.0 / len(names), dtype=np.float64)
         bounds = [(0.0, max_weight) for _ in names]
@@ -211,7 +262,75 @@ class LogOddsEnsemble:
         best_weights = dict(zip(names, np.maximum(result.x, 0.0).tolist(), strict=True))
         if sum(best_weights.values()) <= 1e-8:
             best_weights = {name: 1.0 / len(names) for name in names}
-        return cls(weights=best_weights, eps=eps)
+        return best_weights
+
+    @classmethod
+    def fit_weights(
+        cls,
+        component_survivals: Mapping[str, np.ndarray],
+        deltas: Sequence[float] | np.ndarray,
+        realized_deltas: np.ndarray,
+        objective: str = "crps",
+        eps: float = 1e-6,
+        max_weight: float = 2.0,
+        regimes: Sequence[str] | np.ndarray | None = None,
+        min_regime_samples: int = 20,
+    ) -> LogOddsEnsemble:
+        """Optimize ensemble weights (w_1, ..., w_K) on out-of-fold validation predictions.
+
+        Note: weights are NOT forced to sum to 1, allowing the log-odds pool to simultaneously
+        perform temperature calibration (matching the Substack's 0.375 + 0.50 + 0.115 = 0.99).
+        When `regimes` is supplied (e.g., `"day"` / `"night"`), fits regime-conditional weight
+        vectors in addition to the global fallback weights.
+        """
+        names = list(component_survivals.keys())
+        if not names:
+            raise ValueError("component_survivals must not be empty")
+
+        component_pmfs = {
+            name: survival_to_pmf(arr, enforce_monotone=True)
+            for name, arr in component_survivals.items()
+        }
+        deltas_arr = np.asarray(deltas, dtype=np.float64)
+        y_arr = np.asarray(realized_deltas, dtype=np.float64)
+
+        global_weights = cls._optimize_weight_vector(
+            component_pmfs=component_pmfs,
+            names=names,
+            deltas_arr=deltas_arr,
+            y_arr=y_arr,
+            objective=objective,
+            eps=eps,
+            max_weight=max_weight,
+        )
+
+        fitted_regimes: dict[str, dict[str, float]] = {}
+        if regimes is not None:
+            regime_arr = np.asarray(regimes, dtype=object)
+            if len(regime_arr) != len(y_arr):
+                raise ValueError(
+                    f"regimes length ({len(regime_arr)}) must match realized_deltas ({len(y_arr)})"
+                )
+            for label in dict.fromkeys(regime_arr.tolist()):
+                mask = regime_arr == label
+                if int(np.sum(mask)) < min_regime_samples:
+                    continue
+                sub_pmfs = {name: pmf[mask] for name, pmf in component_pmfs.items()}
+                fitted_regimes[str(label)] = cls._optimize_weight_vector(
+                    component_pmfs=sub_pmfs,
+                    names=names,
+                    deltas_arr=deltas_arr,
+                    y_arr=y_arr[mask],
+                    objective=objective,
+                    eps=eps,
+                    max_weight=max_weight,
+                )
+
+        return cls(
+            weights=global_weights,
+            eps=eps,
+            regime_weights=fitted_regimes or None,
+        )
 
 
 def brier_score(

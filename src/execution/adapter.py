@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from src.execution.edge import FeeModel, KalshiFeeModel, PolymarketFeeModel
 from src.schemas import (
+    ContractType,
     ExchangeName,
     MarketRung,
     OrderbookLevel,
@@ -244,6 +245,8 @@ class PaperExchangeAdapter(ExchangeAdapter):
             event_id=order.event_id,
             market_id=order.market_id,
             threshold=order.threshold,
+            contract_type=order.contract_type,
+            upper_threshold=order.upper_threshold,
             side=order.side,
             status=OrderStatus.DRY_RUN_FILLED,
             filled_quantity=matched_qty,
@@ -485,8 +488,12 @@ class KalshiAdapter(ExchangeAdapter):
 
         return [ev for ev, _ in sorted(earliest_close_by_event.items(), key=lambda kv: kv[1])]
 
-    async def fetch_event_rungs(self, event_id: str) -> list[MarketRung]:
-        """Fetch all open `greater`-type threshold rungs for `event_id` via public REST v2."""
+    async def fetch_event_rungs(
+        self,
+        event_id: str,
+        include_brackets: bool = False,
+    ) -> list[MarketRung]:
+        """Fetch open threshold rungs (and optionally range brackets) for `event_id`."""
         client = self._get_client()
         resp = await client.get(
             "/markets",
@@ -497,20 +504,43 @@ class KalshiAdapter(ExchangeAdapter):
 
         rungs: list[MarketRung] = []
         for m in markets:
-            if m.get("strike_type") != "greater" or m.get("floor_strike") is None:
+            strike_type = str(m.get("strike_type", "")).lower()
+            floor_s = m.get("floor_strike")
+            cap_s = m.get("cap_strike")
+
+            if strike_type == "greater" and floor_s is not None:
+                threshold = _normalize_kalshi_threshold(float(floor_s))
+                contract_type = ContractType.AT_OR_ABOVE
+                upper_threshold: float | None = None
+            elif (
+                include_brackets
+                and strike_type == "between"
+                and floor_s is not None
+                and cap_s is not None
+            ):
+                threshold = float(floor_s)
+                contract_type = ContractType.BETWEEN
+                upper_threshold = float(cap_s)
+            elif include_brackets and strike_type == "less" and cap_s is not None:
+                threshold = float(cap_s)
+                contract_type = ContractType.AT_OR_BELOW
+                upper_threshold = float(cap_s)
+            else:
                 continue
-            threshold = _normalize_kalshi_threshold(float(m["floor_strike"]))
+
             rungs.append(
                 MarketRung(
                     market_id=str(m["ticker"]),
                     event_id=str(m.get("event_ticker") or event_id),
                     exchange=ExchangeName.KALSHI,
                     threshold=threshold,
+                    contract_type=contract_type,
+                    upper_threshold=upper_threshold,
                     open_time=_parse_kalshi_iso_utc(m.get("open_time")),
                     close_time=_parse_kalshi_iso_utc(m.get("close_time")),
                 )
             )
-        rungs.sort(key=lambda r: r.threshold)
+        rungs.sort(key=lambda r: (r.threshold, r.upper_threshold or r.threshold))
         return rungs
 
     async def fetch_orderbook(

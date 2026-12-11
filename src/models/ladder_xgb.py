@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+from scipy.optimize import minimize_scalar
 from scipy.special import expit, logit
 from xgboost import XGBClassifier
 
@@ -68,15 +69,35 @@ class LadderXGBModel(BaseLadderModel):
         self.xgb_params = default_params
         self._estimators: dict[float, XGBClassifier | _ConstantProbEstimator] = {}
         self._is_fitted = False
+        self.oof_calibration_loss_: float | None = None
 
-    def fit(self, X: np.ndarray, y_deltas: np.ndarray) -> LadderXGBModel:
-        """Fit N independent binary XGBoost classifiers, one per threshold rung k."""
+    def fit(
+        self,
+        X: np.ndarray,
+        y_deltas: np.ndarray,
+        calibrate_temperature: bool = False,
+        calibration_splits: int = 5,
+        calibration_objective: str = "log_loss",
+    ) -> LadderXGBModel:
+        """Fit N independent binary XGBoost classifiers, one per threshold rung k.
+
+        When `calibrate_temperature=True`, also runs contiguous out-of-fold temperature
+        scaling before fitting the final full-data estimators.
+        """
         X_arr = np.asarray(X, dtype=np.float64)
         y_arr = np.asarray(y_deltas, dtype=np.float64)
         if X_arr.ndim != 2:
             raise ValueError(f"X must be 2D, got shape {X_arr.shape}")
         if len(y_arr) != X_arr.shape[0]:
             raise ValueError("X and y_deltas must have the same number of samples")
+
+        if calibrate_temperature:
+            self.calibrate_temperature(
+                X_arr,
+                y_arr,
+                n_splits=calibration_splits,
+                objective=calibration_objective,
+            )
 
         self._estimators.clear()
         for idx, k in enumerate(self.deltas):
@@ -97,6 +118,91 @@ class LadderXGBModel(BaseLadderModel):
 
         self._is_fitted = True
         return self
+
+    def calibrate_temperature_from_oof(
+        self,
+        raw_oof_survival: np.ndarray,
+        y_deltas: np.ndarray,
+        objective: str = "log_loss",
+        min_temp: float = 0.25,
+        max_temp: float = 4.0,
+        eps: float = 1e-6,
+    ) -> float:
+        """Fit scalar logit temperature T > 0 on precomputed OOF survival probabilities."""
+        if min_temp <= 0.0 or max_temp <= min_temp:
+            raise ValueError("Require 0 < min_temp < max_temp")
+
+        raw = np.atleast_2d(np.asarray(raw_oof_survival, dtype=np.float64))
+        y_arr = np.asarray(y_deltas, dtype=np.float64)
+        if raw.shape != (len(y_arr), len(self.deltas)):
+            raise ValueError(
+                f"Shape mismatch: raw_oof_survival {raw.shape} vs "
+                f"expected ({len(y_arr)}, {len(self.deltas)})"
+            )
+
+        targets = (y_arr[:, np.newaxis] >= self._deltas_array[np.newaxis, :]).astype(np.float64)
+        raw_logits = logit(np.clip(raw, eps, 1.0 - eps))
+
+        def _loss(temp: float) -> float:
+            cal = np.clip(expit(raw_logits / temp), eps, 1.0 - eps)
+            if objective == "log_loss":
+                return float(
+                    -np.mean(targets * np.log(cal) + (1.0 - targets) * np.log(1.0 - cal))
+                )
+            if objective == "brier":
+                return float(np.mean((cal - targets) ** 2))
+            raise ValueError(f"Unsupported objective '{objective}'; use 'log_loss' or 'brier'")
+
+        res = minimize_scalar(_loss, bounds=(min_temp, max_temp), method="bounded")
+        best_temp = float(res.x) if res.success and np.isfinite(res.x) else 1.0
+        self.temperature = best_temp
+        self.oof_calibration_loss_ = float(res.fun)
+        return best_temp
+
+    def calibrate_temperature(
+        self,
+        X: np.ndarray,
+        y_deltas: np.ndarray,
+        n_splits: int = 5,
+        objective: str = "log_loss",
+        min_temp: float = 0.25,
+        max_temp: float = 4.0,
+    ) -> float:
+        """Estimate and set logit temperature via contiguous time-ordered out-of-fold CV."""
+        X_arr = np.asarray(X, dtype=np.float64)
+        y_arr = np.asarray(y_deltas, dtype=np.float64)
+        n = X_arr.shape[0]
+        if n_splits < 2:
+            raise ValueError("n_splits must be >= 2")
+        if n < n_splits * 4:
+            raise ValueError(
+                f"Need at least {n_splits * 4} samples for {n_splits}-fold calibration"
+            )
+
+        # Contiguous blocks preserve temporal locality (avoiding adjacent-hour leakage)
+        fold_indices = np.array_split(np.arange(n), n_splits)
+        oof_raw = np.empty((n, len(self.deltas)), dtype=np.float64)
+
+        for fold_idx in range(n_splits):
+            val_idx = fold_indices[fold_idx]
+            train_idx = np.concatenate([fold_indices[j] for j in range(n_splits) if j != fold_idx])
+            fold_model = LadderXGBModel(
+                deltas=self.deltas,
+                xgb_params=dict(self.xgb_params),
+                temperature=1.0,
+                laplace_alpha=self.laplace_alpha,
+                random_state=self.random_state + 100 * fold_idx,
+            )
+            fold_model.fit(X_arr[train_idx], y_arr[train_idx])
+            oof_raw[val_idx] = fold_model.predict_raw_survival(X_arr[val_idx])
+
+        return self.calibrate_temperature_from_oof(
+            oof_raw,
+            y_arr,
+            objective=objective,
+            min_temp=min_temp,
+            max_temp=max_temp,
+        )
 
     def predict_raw_survival(self, X: np.ndarray) -> np.ndarray:
         """Predict raw (pre-PAVA) per-rung survival probabilities of shape (N, M)."""

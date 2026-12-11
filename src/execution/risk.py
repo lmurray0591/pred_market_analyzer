@@ -6,9 +6,19 @@ import math
 from collections import defaultdict
 from datetime import UTC, date, datetime
 
+import numpy as np
 from pydantic import BaseModel, ConfigDict
 
-from src.schemas import EdgeSignal, OrderFill, OrderSide, RiskLimits
+from src.models.base import bin_representatives
+from src.schemas import (
+    ContractType,
+    EdgeSignal,
+    ForecastDistribution,
+    OrderFill,
+    OrderSide,
+    RiskLimits,
+    contract_resolves_yes,
+)
 
 
 class RiskCheckResult(BaseModel):
@@ -22,7 +32,7 @@ class RiskCheckResult(BaseModel):
 
 
 class RiskManager:
-    """Enforces strict per-trade/rung/event lot caps, snipe windows, and a daily kill switch."""
+    """Enforces lot caps, notional caps, correlated PMF worst-case loss caps, and kill switch."""
 
     def __init__(self, limits: RiskLimits | None = None) -> None:
         self.limits = limits or RiskLimits()
@@ -34,6 +44,7 @@ class RiskManager:
         self._rung_lots: dict[tuple[str, str], int] = defaultdict(int)
         self._event_lots: dict[str, int] = defaultdict(int)
         self._event_notional_usd: dict[str, float] = defaultdict(float)
+        self._event_positions: dict[str, list[OrderFill]] = defaultdict(list)
 
     def _roll_day_if_needed(self, trade_date: date) -> None:
         if self._current_day is None:
@@ -84,11 +95,78 @@ class RiskManager:
             )
         return self._kill_switch_triggered
 
+    @staticmethod
+    def _unit_outcome_pnl(
+        outcome_values: np.ndarray,
+        side: OrderSide,
+        contract_type: ContractType,
+        threshold: float,
+        upper_threshold: float | None,
+        price: float,
+        fee_per_contract: float,
+    ) -> np.ndarray:
+        """Compute per-contract net P&L across every discrete outcome bin value."""
+        payouts = np.array(
+            [
+                1.0
+                if contract_resolves_yes(
+                    contract_type=contract_type,
+                    threshold=threshold,
+                    realized_value=float(y),
+                    upper_threshold=upper_threshold,
+                )
+                else 0.0
+                for y in outcome_values
+            ],
+            dtype=np.float64,
+        )
+        if side == OrderSide.BUY_YES:
+            return payouts - price - fee_per_contract
+        return price - payouts - fee_per_contract
+
+    def event_outcome_pnl_profile(
+        self,
+        event_id: str,
+        distribution: ForecastDistribution,
+    ) -> np.ndarray:
+        """Return net portfolio P&L vector across every PMF outcome bin for `event_id`."""
+        outcome_values = distribution.reference_value + bin_representatives(
+            np.asarray(distribution.deltas, dtype=np.float64)
+        )
+        total_pnl = np.zeros(len(outcome_values), dtype=np.float64)
+        for fill in self._event_positions.get(event_id, []):
+            if fill.filled_quantity <= 0:
+                continue
+            fee_per_ct = fill.fee_usd / fill.filled_quantity
+            unit_pnl = self._unit_outcome_pnl(
+                outcome_values=outcome_values,
+                side=fill.side,
+                contract_type=fill.contract_type,
+                threshold=fill.threshold,
+                upper_threshold=fill.upper_threshold,
+                price=fill.average_price,
+                fee_per_contract=fee_per_ct,
+            )
+            total_pnl += unit_pnl * fill.filled_quantity
+        return total_pnl
+
+    def event_worst_case_loss_usd(
+        self,
+        event_id: str,
+        distribution: ForecastDistribution,
+    ) -> float:
+        """Return correlated worst-case loss (USD >= 0) across all PMF outcome bins."""
+        profile = self.event_outcome_pnl_profile(event_id, distribution)
+        if len(profile) == 0:
+            return 0.0
+        return float(max(0.0, -float(np.min(profile))))
+
     def check_and_size(
         self,
         signal: EdgeSignal,
         market_open_time: datetime | None = None,
         now: datetime | None = None,
+        distribution: ForecastDistribution | None = None,
     ) -> RiskCheckResult:
         """Validate all pre-trade risk constraints and compute capped contract quantity."""
         ts = now or signal.timestamp
@@ -185,13 +263,54 @@ class RiskManager:
             remaining_event,
             max_by_notional,
         )
+
+        # Enforce event-level correlated PMF worst-case loss cap when configured
+        if (
+            self.limits.max_event_worst_case_loss_usd is not None
+            and distribution is not None
+            and qty > 0
+        ):
+            cap = self.limits.max_event_worst_case_loss_usd
+            outcome_values = distribution.reference_value + bin_representatives(
+                np.asarray(distribution.deltas, dtype=np.float64)
+            )
+            base_pnl = self.event_outcome_pnl_profile(signal.event_id, distribution)
+            unit_pnl = self._unit_outcome_pnl(
+                outcome_values=outcome_values,
+                side=signal.side,
+                contract_type=signal.contract_type,
+                threshold=signal.threshold,
+                upper_threshold=signal.upper_threshold,
+                price=signal.executable_price,
+                fee_per_contract=signal.fee_per_contract,
+            )
+            max_by_pmf = qty
+            for base_val, unit_val in zip(base_pnl, unit_pnl, strict=True):
+                if unit_val < -1e-12:
+                    headroom = base_val + cap
+                    if headroom <= 1e-9:
+                        max_by_pmf = 0
+                        break
+                    allowed = math.floor((headroom + 1e-12) / (-unit_val))
+                    max_by_pmf = min(max_by_pmf, max(0, allowed))
+            if max_by_pmf <= 0:
+                return RiskCheckResult(
+                    approved=False,
+                    approved_quantity=0,
+                    reason=(
+                        "Event correlated PMF worst-case loss cap reached "
+                        f"(${cap:.2f})"
+                    ),
+                )
+            qty = min(qty, max_by_pmf)
+
         if qty <= 0:
             return RiskCheckResult(approved=False, approved_quantity=0, reason="Zero sized order")
 
         return RiskCheckResult(approved=True, approved_quantity=int(qty))
 
     def record_fill(self, fill: OrderFill) -> None:
-        """Update live per-rung and per-event exposure ledgers after an executed fill."""
+        """Update live per-rung, per-event, and correlated position ledgers after a fill."""
         if fill.filled_quantity <= 0:
             return
         rung_key = (fill.event_id, fill.market_id)
@@ -202,6 +321,7 @@ class RiskManager:
             fill.average_price if fill.side == OrderSide.BUY_YES else (1.0 - fill.average_price)
         )
         self._event_notional_usd[fill.event_id] += unit_cost * fill.filled_quantity + fill.fee_usd
+        self._event_positions[fill.event_id].append(fill)
 
     def rung_exposure_lots(self, event_id: str, market_id: str) -> int:
         return self._rung_lots[(event_id, market_id)]

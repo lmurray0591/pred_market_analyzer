@@ -1,0 +1,32 @@
+# Changelog
+
+All notable changes to `pred_market_analyzer` are documented in this file.
+
+## [0.2.0] - 2026-12-11
+
+### Bug Fixes
+- **Local solar geometry & `is_daytime` fix (`src/data/features.py`)**: Replaced the UTC hour heuristic (`7.0 <= hour_frac <= 19.0`) with astronomical solar elevation & local solar time computed from station `(latitude, longitude)` and `target_time` (with built-in `KNOWN_STATION_COORDS` fallback), plus `solar_elevation_deg` and 1-hour `solar_elevation_change`.
+- **Target-hour HRRR covariates (`src/data/live_feeds.py`, `src/data/features.py`)**: Extracted HRRR covariates at both `curr_idx` and `targ_idx` (`BaselineForecast.target_covariates`) and added `baseline_target_*` and `baseline_delta_*` (`target - current`) features.
+- **Preserved T-group precision (`src/cli.py`, `src/models/persistence.py`)**: Removed premature integer rounding of `feature_snap.live.actual_value` in `run_live_dry_run` and added monotone survival interpolation (`interpolate_survival_to_deltas`) onto exact Kalshi strikes.
+
+### Hourly Model & Feature Upgrades
+- **Richer meteorological features (`src/data/features.py`, `src/data/feeds.py`, `src/data/live_feeds.py`)**: Added meteorological wind vector `(wind_u, wind_v)`, dewpoint depression (`live`, `baseline`, `disagreement`, `target`), barometric pressure (`pressure_hpa` from METAR `SLP`/`Axxxx` and Open-Meteo `pressure_msl`), and 3-hour pressure tendency (`pressure_tendency_3h` from METAR RMK `5appp` and multi-hour history).
+- **Heteroscedastic parametric Gaussian baseline (`src/models/parametric_normal.py`)**: Added `HeteroscedasticNormalModel` (smooth NGBoost-style $\mathcal{N}(\mu(x), (\text{sigma\_scale} \cdot \sigma(x))^2)$ anchor with OOF residual log-variance modeling and OOF NLL $\sigma$-calibration).
+- **Calibration, early stopping & walk-forward CV (`src/models/nn_model.py`, `src/models/ladder_xgb.py`, `src/models/ensemble.py`, `src/models/persistence.py`)**:
+  - Added chronological validation split, early stopping with best-weight restoration, LR scheduling, and `state_bundle()` persistence to `LadderMLPModel`.
+  - Added contiguous out-of-fold temperature calibration (`calibrate_temperature`, `calibrate_temperature_from_oof`) to `LadderXGBModel`.
+  - Added regime-conditional (`day`/`night`) weight fitting and blending to `LogOddsEnsemble`.
+  - Upgraded `train_station_bundle` to multi-fold expanding walk-forward CV over the 4-component ensemble (`ladder`, `nn`, `parametric`, `benchmark`).
+- **Real historical data pipeline & persistence (`src/data/historical.py`, `src/models/persistence.py`, `src/cli.py`)**: Added `IEMHistoricalASOSClient`, `OpenMeteoHistoricalForecastClient`, `HistoricalDatasetBuilder`, `save_station_bundle`/`load_station_bundle`, and the `train-station` CLI command.
+- **Intra-hour 5-min ASOS/SPECI & stale cache invalidation (`src/data/live_feeds.py`, `src/execution/sniper.py`)**: Added `IEMFiveMinuteASOSClient` and atomic `OpeningQuoteSniper.invalidate_forecast` / `refresh_if_newer_observation`.
+
+### Daily High/Low Market Support
+- **2°F bracket contracts (`src/schemas.py`, `src/execution/edge.py`, `src/execution/adapter.py`, `src/execution/sniper.py`, `src/backtest/engine.py`)**: Added `ContractType` (`AT_OR_ABOVE`, `AT_OR_BELOW`, `BETWEEN`), `ForecastDistribution.prob_between` / `prob_at_or_below` / `prob_for_contract`, `KalshiAdapter.fetch_event_rungs(..., include_brackets=True)`, and full bracket settlement in `EventDrivenBacktester`.
+- **Daily forecasting pipeline & NWS CLI feeds (`src/models/daily.py`, `src/data/daily_feeds.py`)**: Added `DailyWeatherForecastPipeline` centered on NBM/HRRR/ECMWF/GFS consensus daily high/low (`deltas = -6..+6`), `NWSCLIBiasAdjuster` (5-min peak vs. hourly METAR bias), `apply_intraday_extreme_truncation` (`T_max_so_far`/`T_min_so_far`), `IEMNWSCLIClient`, and `OpenMeteoMultiModelDailyClient`.
+
+### Risk & Execution Polish
+- **L2 orderbook depth sweeping (`src/execution/edge.py`, `src/schemas.py`)**: Added `RiskLimits.sweep_l2_depth` and multi-level L2 ask/bid sweeping with VWAP `executable_price`, `levels_swept`, and `effective_limit_price`.
+- **Correlated event-level PMF risk limits (`src/execution/risk.py`, `src/schemas.py`)**: Added `RiskLimits.max_event_worst_case_loss_usd`, `RiskManager.event_outcome_pnl_profile`, `RiskManager.event_worst_case_loss_usd`, and $O(M)$ correlated PMF worst-case loss sizing across all open rungs of an event.
+
+## [0.1.0] - Initial Release
+- Initial threshold-ladder XGBoost + PyTorch MLP + NBM log-odds ensemble, executable bid/ask edge calculator, risk manager, dry-run opening-quote sniper, and event-driven backtester.
