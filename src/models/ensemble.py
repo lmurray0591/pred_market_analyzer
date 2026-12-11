@@ -467,3 +467,103 @@ def evaluate_calibration(
         edge_realized_corr_pearson=pearson_corr,
         edge_realized_corr_spearman=spearman_corr,
     )
+
+
+def reliability_curve(
+    survival_probs: np.ndarray,
+    deltas: Sequence[float] | np.ndarray,
+    realized_deltas: np.ndarray,
+    n_bins: int = 10,
+) -> dict[str, object]:
+    """Compute binned reliability diagram stats and Expected Calibration Error (ECE)."""
+    s = np.atleast_2d(np.asarray(survival_probs, dtype=np.float64))
+    d = np.asarray(deltas, dtype=np.float64)
+    y = np.asarray(realized_deltas, dtype=np.float64)
+    if s.shape != (len(y), len(d)):
+        raise ValueError(f"Shape mismatch: {s.shape} vs ({len(y)}, {len(d)})")
+
+    targets = (y[:, np.newaxis] >= d[np.newaxis, :]).astype(np.float64).ravel()
+    preds = np.clip(s.ravel(), 0.0, 1.0)
+    edges = np.linspace(0.0, 1.0, n_bins + 1)
+
+    bins: list[dict[str, float | int]] = []
+    ece = 0.0
+    total = len(preds)
+    for b in range(n_bins):
+        lo, hi = float(edges[b]), float(edges[b + 1])
+        mask = (preds >= lo) & (preds <= hi if b == n_bins - 1 else preds < hi)
+        cnt = int(np.sum(mask))
+        if cnt == 0:
+            continue
+        mean_p = float(np.mean(preds[mask]))
+        emp_freq = float(np.mean(targets[mask]))
+        ece += (cnt / total) * abs(mean_p - emp_freq)
+        bins.append(
+            {
+                "bin_low": round(lo, 4),
+                "bin_high": round(hi, 4),
+                "count": cnt,
+                "mean_pred": round(mean_p, 4),
+                "empirical_freq": round(emp_freq, 4),
+            }
+        )
+
+    return {"ece": round(float(ece), 6), "n_pairs": total, "bins": bins}
+
+
+def randomized_pit_diagnostics(
+    pmf_probs: np.ndarray,
+    deltas: Sequence[float] | np.ndarray,
+    realized_deltas: np.ndarray,
+    n_bins: int = 10,
+    seed: int = 42,
+) -> dict[str, object]:
+    """Compute Czado et al. (2009) randomized PIT histogram & dispersion diagnostics.
+
+    For a well-calibrated discrete predictive PMF, randomized PIT values follow Uniform(0, 1)
+    with mean ~0.50 and std ~0.2887 (1 / sqrt(12)).
+    """
+    p = np.atleast_2d(np.asarray(pmf_probs, dtype=np.float64))
+    d = np.asarray(deltas, dtype=np.float64)
+    y = np.asarray(realized_deltas, dtype=np.float64)
+    if p.shape != (len(y), len(d) + 1):
+        raise ValueError(f"Shape mismatch: {p.shape} vs ({len(y)}, {len(d) + 1})")
+
+    p = np.clip(p, 0.0, 1.0)
+    p = p / np.sum(p, axis=1, keepdims=True)
+    cdf = np.cumsum(p, axis=1)
+    bin_idx = np.searchsorted(d, y, side="right")
+
+    rows = np.arange(len(y))
+    upper = cdf[rows, bin_idx]
+    lower = np.where(bin_idx > 0, cdf[rows, np.maximum(bin_idx - 1, 0)], 0.0)
+
+    rng = np.random.default_rng(seed)
+    pit = lower + rng.uniform(0.0, 1.0, size=len(y)) * np.maximum(upper - lower, 0.0)
+
+    hist_counts, _ = np.histogram(pit, bins=np.linspace(0.0, 1.0, n_bins + 1))
+    hist_probs = hist_counts / max(1, len(y))
+    expected_prob = 1.0 / n_bins
+    uniformity_l1 = float(np.sum(np.abs(hist_probs - expected_prob)))
+
+    pit_mean = float(np.mean(pit))
+    pit_std = float(np.std(pit))
+    ideal_std = 1.0 / np.sqrt(12.0)
+
+    if abs(pit_mean - 0.5) > 0.08:
+        status = "biased"
+    elif pit_std > ideal_std + 0.04:
+        status = "underdispersed"
+    elif pit_std < ideal_std - 0.04:
+        status = "overdispersed"
+    else:
+        status = "well_calibrated"
+
+    return {
+        "pit_mean": round(pit_mean, 4),
+        "pit_std": round(pit_std, 4),
+        "ideal_std": round(float(ideal_std), 4),
+        "uniformity_l1_error": round(uniformity_l1, 4),
+        "status": status,
+        "hist_counts": [int(c) for c in hist_counts.tolist()],
+    }

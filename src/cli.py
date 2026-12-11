@@ -19,6 +19,7 @@ from src.data.features import DisagreementFeatureBuilder
 from src.data.feeds import SyntheticWeatherGenerator
 from src.data.historical import HistoricalDatasetBuilder
 from src.data.live_feeds import PublicNOAAWeatherFeed, resolve_station
+from src.data.quality import ShadowAuditLogger, validate_feature_snapshot
 from src.execution.adapter import KalshiAdapter, PaperExchangeAdapter
 from src.execution.edge import EdgeCalculator, KalshiFeeModel
 from src.execution.sniper import OpeningQuoteSniper
@@ -151,12 +152,29 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--start-date",
         default="",
-        help="Historical start date (YYYY-MM-DD) for train-station (default: 90 days ago).",
+        help=(
+            "Historical start date (YYYY-MM-DD) for train-station "
+            "(default: 365 days ago; 2-3 years recommended)."
+        ),
     )
     parser.add_argument(
         "--end-date",
         default="",
         help="Historical end date (YYYY-MM-DD) for train-station (default: yesterday).",
+    )
+    parser.add_argument(
+        "--recency-half-life-days",
+        type=float,
+        default=365.0,
+        help="Exponential recency decay half-life in days for train-station (default: 365.0).",
+    )
+    parser.add_argument(
+        "--shadow-log",
+        default="logs/shadow_audit.jsonl",
+        help=(
+            "JSONL path to log live forecasts, Kalshi L2 quotes, and signals "
+            "(set empty string '' to disable)."
+        ),
     )
     parser.add_argument(
         "--synthetic",
@@ -350,6 +368,7 @@ async def run_train_station(
     model_dir: str | Path,
     use_synthetic: bool = False,
     n_synthetic_events: int = 360,
+    recency_half_life_days: float | None = 365.0,
 ) -> None:
     """Fetch historical (or synthetic) data, train a calibrated StationModelBundle, and save."""
     station = resolve_station(series_or_station)
@@ -368,7 +387,7 @@ async def run_train_station(
             date.fromisoformat(end_date_str) if end_date_str else (today_utc - timedelta(days=1))
         )
         start_d = (
-            date.fromisoformat(start_date_str) if start_date_str else (end_d - timedelta(days=90))
+            date.fromisoformat(start_date_str) if start_date_str else (end_d - timedelta(days=365))
         )
         hist_builder = HistoricalDatasetBuilder()
         dataset = await hist_builder.build(station.station_id, start_date=start_d, end_date=end_d)
@@ -384,17 +403,33 @@ async def run_train_station(
         realized_deltas=realized_deltas,
         benchmark_means=benchmark_means,
         benchmark_stds=benchmark_stds,
+        recency_half_life_days=recency_half_life_days,
     )
     saved_path = save_station_bundle(bundle, model_dir)
+    pit = bundle.metadata.get("oof_pit", {})
     print(f"=== Trained Per-Station Model Bundle: {station.station_id} ===")
     print(f"Source      : {data_source}")
     print(f"Saved to    : {saved_path}")
-    print(f"XGB Temp    : {bundle.ladder_model.temperature:.3f}")
-    print(f"MLP Epoch   : {bundle.nn_model.best_epoch_}")
     print(
-        f"OOF Brier   : {bundle.metadata['oof_brier']:.4f} | "
-        f"CRPS: {bundle.metadata['oof_crps']:.4f}"
+        f"XGB Temp    : {bundle.ladder_model.temperature:.3f} | "
+        f"Param SigmaScale: {bundle.metadata.get('parametric_sigma_scale')} | "
+        f"MLP Epoch: {bundle.nn_model.best_epoch_}"
     )
+    print(
+        f"OOF Brier   : {bundle.metadata['oof_brier']:.4f} "
+        f"(NBM={bundle.metadata['oof_nbm_brier']:.4f}, "
+        f"BSS={bundle.metadata['oof_bss_vs_nbm']:+.3f}) | "
+        f"CRPS: {bundle.metadata['oof_crps']:.4f} | "
+        f"ECE: {bundle.metadata['oof_ece']:.4f}"
+    )
+    if isinstance(pit, dict) and pit:
+        print(
+            f"OOF PIT     : status={pit.get('status')} | mean={pit.get('pit_mean')} | "
+            f"std={pit.get('pit_std')} (ideal={pit.get('ideal_std')}) | "
+            f"L1={pit.get('uniformity_l1_error')}"
+        )
+    if bundle.metadata.get("oof_regime_metrics"):
+        print(f"Regime OOF  : {bundle.metadata['oof_regime_metrics']}")
     print(f"Weights     : {bundle.ensemble.weights}")
     if bundle.ensemble.regime_weights:
         print(f"Regimes     : {bundle.ensemble.regime_weights}")
@@ -408,8 +443,13 @@ async def run_live_dry_run(
     benchmark_only: bool,
     config: SniperConfig,
     model_dir: str | Path = "models",
+    shadow_log_path: str | Path | None = "logs/shadow_audit.jsonl",
 ) -> None:
-    """Run OpeningQuoteSniper in DRY-RUN against live public NOAA + Kalshi orderbook feeds."""
+    """Run OpeningQuoteSniper in DRY-RUN against live public NOAA + Kalshi orderbook feeds.
+
+    Strictly uses real live weather data: loads a trained per-station bundle from `model_dir`
+    when available, otherwise falls back cleanly to pure live NOAA (HRRR disagreement + NBM).
+    """
     if not config.is_dry_run:
         raise PermissionError("live-dry-run command is restricted to DRY-RUN paper trading mode")
 
@@ -448,8 +488,20 @@ async def run_live_dry_run(
             target_time=target_time,
         )
 
+        # Pre-inference data quality gate (staleness, physical bounds, sensor jump sanity)
+        quality = validate_feature_snapshot(feature_snap)
+        if not quality.passed:
+            logger.error(
+                "Data quality gate FAILED for %s (%s): %s",
+                station.station_id,
+                event_id,
+                "; ".join(quality.issues),
+            )
+            raise RuntimeError(
+                f"Refusing to trade on failed weather data quality gate: {quality.issues}"
+            )
+
         builder = DisagreementFeatureBuilder()
-        feat_vec = builder.transform_one(feature_snap)
         feat_dict = builder.to_feature_dict(feature_snap)
 
         # Preserve full T-group precision on live.actual_value; map exact deltas to Kalshi strikes
@@ -465,8 +517,34 @@ async def run_live_dry_run(
         dist_ladder: ForecastDistribution | None = None
         dist_nn: ForecastDistribution | None = None
 
-        if benchmark_only:
-            # Pure live NOAA blend: HRRR disagreement-shifted normal + NOAA NBM
+        trained_bundle = None
+        if not benchmark_only:
+            try:
+                trained_bundle = load_station_bundle(station.station_id, model_dir)
+            except FileNotFoundError:
+                trained_bundle = None
+
+        if trained_bundle is not None:
+            blended_dist, dist_ladder, dist_nn, dist_nbm = trained_bundle.predict_for_snapshot(
+                snapshot=feature_snap,
+                target_deltas=live_deltas,
+                benchmark_adapter=nbm_adapter,
+                builder=builder,
+            )
+            regime = "day" if feat_dict.get("is_daytime", 0.0) >= 0.5 else "night"
+            mode_label = (
+                f"TRAINED {station.station_id} BUNDLE ({regime.upper()} REGIME) + LIVE NBM"
+            )
+        else:
+            if not benchmark_only:
+                logger.warning(
+                    "No trained bundle found for %s in %s; using pure LIVE NOAA "
+                    "(HRRR disagreement + NBM) instead of synthetic fallback. "
+                    "Run `pred-market-sniper train-station --series %s` to train on real archives.",
+                    station.station_id,
+                    model_dir,
+                    station.station_id,
+                )
             hrrr_adj_mean = (
                 feature_snap.baseline.target_value_forecast
                 + 0.35 * feat_dict["disagreement_value"]
@@ -481,65 +559,15 @@ async def run_live_dry_run(
                 {"hrrr": dist_hrrr, "benchmark": dist_nbm}
             )
             mode_label = "LIVE NOAA (HRRR Disagreement + NBM Log-Odds)"
-        else:
-            trained_bundle = None
-            try:
-                trained_bundle = load_station_bundle(station.station_id, model_dir)
-            except FileNotFoundError:
-                trained_bundle = None
-
-            if trained_bundle is not None:
-                blended_dist, dist_ladder, dist_nn, dist_nbm = (
-                    trained_bundle.predict_for_snapshot(
-                        snapshot=feature_snap,
-                        target_deltas=live_deltas,
-                        benchmark_adapter=nbm_adapter,
-                        builder=builder,
-                    )
-                )
-                regime = "day" if feat_dict.get("is_daytime", 0.0) >= 0.5 else "night"
-                mode_label = (
-                    f"TRAINED {station.station_id} BUNDLE ({regime.upper()} REGIME) + LIVE NBM"
-                )
-            else:
-                logger.warning(
-                    "No trained bundle found for %s in %s; falling back to demo synthetic fit. "
-                    "Run `pred-market-sniper train-station --series %s` to train on real data.",
-                    station.station_id,
-                    model_dir,
-                    station.station_id,
-                )
-                synth = SyntheticWeatherGenerator(station_id=station.station_id, seed=42).generate(
-                    n_events=220
-                )
-                X_train = builder.transform_batch(synth.snapshots)
-                y_train = synth.realized_deltas
-
-                ladder_model = LadderXGBModel(
-                    deltas=live_deltas, xgb_params={"n_estimators": 50, "max_depth": 3}
-                ).fit(X_train, y_train)
-                nn_model = LadderMLPModel(deltas=live_deltas, epochs=25, batch_size=32).fit(
-                    X_train, y_train
-                )
-
-                dist_ladder = ladder_model.predict_distribution(
-                    feat_vec, event_id=event_id, reference_value=ref_val
-                )
-                dist_nn = nn_model.predict_distribution(
-                    feat_vec, event_id=event_id, reference_value=ref_val
-                )
-                ensemble = LogOddsEnsemble(weights=DEFAULT_ENSEMBLE_WEIGHTS)
-                blended_dist = ensemble.blend_distributions(
-                    {"ladder": dist_ladder, "nn": dist_nn, "benchmark": dist_nbm}
-                )
-                mode_label = "LIVE NOAA DATA + DEMO-FITTED XGB/MLP + LIVE NBM LOG-ODDS"
 
         print(f"=== Live Public Market & NOAA Feed Dry-Run ({mode_label}) ===")
         print(
-            f"Station : {station.station_id} ({station.name}) | Series: {station.kalshi_hourly_series}"
+            f"Station : {station.station_id} ({station.name}) | "
+            f"Series: {station.kalshi_hourly_series}"
         )
         print(
-            f"Event   : {event_id} | Open: {open_time.isoformat()} | Close: {target_time.isoformat()}"
+            f"Event   : {event_id} | Open: {open_time.isoformat()} | "
+            f"Close: {target_time.isoformat()}"
         )
         print(
             f"Live METAR : {feature_snap.live.actual_value:.2f}°F "
@@ -559,6 +587,7 @@ async def run_live_dry_run(
             *(adapter.fetch_orderbook(r.market_id, r.event_id, r.threshold) for r in rungs)
         )
         edge_calc = EdgeCalculator(fee_model=adapter.fee_model, risk_limits=config.risk_limits)
+        initial_signals = []
 
         print(
             "\nRung   | Ticker                         |  Bid (Sz)  |  Ask (Sz)  | "
@@ -582,6 +611,8 @@ async def run_live_dry_run(
                 else "    -     "
             )
             sig = edge_calc.evaluate_rung(snap, p_blend) if p_blend is not None else None
+            if sig is not None:
+                initial_signals.append(sig)
             sig_str = (
                 f"{sig.side.value.upper()} +{sig.net_edge:.1%} @ {sig.executable_price:.2f}"
                 if sig is not None
@@ -591,6 +622,16 @@ async def run_live_dry_run(
                 f">={rung.threshold:4.0f}° | {rung.market_id:<30s} | {bid_str} | {ask_str} | "
                 f"{_format_prob(p_xgb)} | {_format_prob(p_nn)} | {_format_prob(p_nbm)} | "
                 f"{_format_prob(p_blend)} | {sig_str}"
+            )
+
+        if shadow_log_path:
+            ShadowAuditLogger(shadow_log_path).log_event_snapshot(
+                snapshot=feature_snap,
+                distribution=blended_dist,
+                orderbooks=initial_snaps,
+                signals=initial_signals,
+                mode_label=mode_label,
+                quality_result=quality,
             )
     finally:
         await adapter.disconnect()
@@ -602,6 +643,8 @@ async def run_live_dry_run(
         rungs=rungs,
         open_time=open_time,
         distribution=blended_dist,
+        observation_time=feature_snap.live.observed_at,
+        live_temp_f=feature_snap.live.actual_value,
     )
     summary = await sniper.run_event(event_id)
 
@@ -661,6 +704,7 @@ def main() -> None:
                 model_dir=args.model_dir,
                 use_synthetic=args.synthetic,
                 n_synthetic_events=args.events,
+                recency_half_life_days=args.recency_half_life_days,
             )
         )
     else:
@@ -673,6 +717,7 @@ def main() -> None:
                 benchmark_only=args.benchmark_only,
                 config=config,
                 model_dir=args.model_dir,
+                shadow_log_path=args.shadow_log or None,
             )
         )
 

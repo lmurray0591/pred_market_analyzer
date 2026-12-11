@@ -381,10 +381,12 @@ class HistoricalDatasetBuilder:
         asos_client: IEMHistoricalASOSClient | None = None,
         forecast_client: OpenMeteoHistoricalForecastClient | None = None,
         default_nbm_std: float = 1.6,
+        strict_settlement_window_minutes: float = 15.0,
     ) -> None:
         self.asos_client = asos_client or IEMHistoricalASOSClient()
         self.forecast_client = forecast_client or OpenMeteoHistoricalForecastClient()
         self.default_nbm_std = float(default_nbm_std)
+        self.strict_settlement_window_minutes = float(strict_settlement_window_minutes)
 
     async def build(
         self,
@@ -412,12 +414,19 @@ class HistoricalDatasetBuilder:
         hrrr_by_hour: dict[datetime, tuple[float, dict[str, float]]],
         nbm_by_hour: dict[datetime, float],
     ) -> HistoricalWeatherDataset:
-        """Join hourly live obs (t-1h), settlement obs (t), HRRR (t-1h, t), and NBM (t)."""
+        """Join hourly live obs (t-1h), settlement obs (t), HRRR (t-1h, t), and NBM (t).
+
+        Enforces strict temporal causality:
+        - `live_obs.observed_at` must precede `target_hour` (no lookahead into settlement hour).
+        - `settled_obs.observed_at` must lie within `strict_settlement_window_minutes` of
+          `target_hour` (ensuring official top-of-hour `:53`/`:00` settlement METARs).
+        """
         snapshots: list[FeatureSnapshot] = []
         realized_vals: list[float] = []
         realized_deltas: list[float] = []
         bench_means: list[float] = []
         bench_stds: list[float] = []
+        max_settle_sec = self.strict_settlement_window_minutes * 60.0
 
         for target_hour in sorted(obs_by_hour.keys()):
             curr_hour = target_hour - timedelta(hours=1)
@@ -427,6 +436,12 @@ class HistoricalDatasetBuilder:
             hrrr_targ = hrrr_by_hour.get(target_hour)
 
             if live_obs is None or settled_obs is None or hrrr_curr is None or hrrr_targ is None:
+                continue
+
+            # Guard against lookahead and off-hour SPECI settlement contamination
+            if live_obs.observed_at >= target_hour:
+                continue
+            if abs((settled_obs.observed_at - target_hour).total_seconds()) > max_settle_sec:
                 continue
 
             curr_temp, curr_covs = hrrr_curr

@@ -2,6 +2,17 @@
 
 All notable changes to `pred_market_analyzer` are documented in this file.
 
+## [0.2.1] - 2026-12-11
+
+### Production Guardrails & Calibration Diagnostics
+- **Removed silent synthetic fallback in `live-dry-run` (`src/cli.py`)**: When no trained per-station bundle exists in `models/<STATION>/`, `run_live_dry_run` now falls back cleanly to pure live NOAA (HRRR disagreement + NBM) rather than fitting on `SyntheticWeatherGenerator`.
+- **Pre-inference data quality gates (`src/data/quality.py`, `src/cli.py`)**: Added `validate_feature_snapshot` to reject stale METARs (`> 75 min`), out-of-range temperatures, implausible single-step sensor jumps (`> 15°F`), extreme live-vs-HRRR divergence (`> 20°F`), and non-causal forecast timestamps (`issued_at > target_time`).
+- **JSONL shadow audit logger (`src/data/quality.py`, `src/cli.py`)**: Added `ShadowAuditLogger` (`--shadow-log logs/shadow_audit.jsonl`) to record live forecasts, Kalshi L2 best bid/ask quotes, spreads, and signals for real out-of-sample market-disagreement auditing.
+- **Strict historical settlement-window causality (`src/data/historical.py`)**: Added `strict_settlement_window_minutes=15.0` and lookahead guards to `HistoricalDatasetBuilder.align` so off-hour SPECIs cannot contaminate top-of-hour settlement targets.
+- **Exponential recency weighting (`src/models/persistence.py`, `ladder_xgb.py`, `nn_model.py`, `parametric_normal.py`)**: Added `compute_recency_weights` (`--recency-half-life-days 365.0`) and `sample_weight` support across all base models, with `train-station` defaulting to a 365-day lookback.
+- **Walk-forward reliability & PIT diagnostics (`src/models/ensemble.py`, `src/models/persistence.py`, `src/cli.py`)**: Added `reliability_curve` (Expected Calibration Error), `randomized_pit_diagnostics` (Czado discrete PIT histogram & dispersion status), Brier Skill Score vs. NBM, and per-regime (`day`/`night`) OOF metrics.
+- **Improvement backlog (`ROADMAP.md`)**: Created `ROADMAP.md` tracking future statistical, data, monitoring, and execution enhancements.
+
 ## [0.2.0] - 2026-12-11
 
 ### Bug Fixes

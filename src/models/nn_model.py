@@ -103,8 +103,16 @@ class LadderMLPModel(BaseLadderModel):
         logits: torch.Tensor,
         targets: torch.Tensor,
         bce: nn.BCEWithLogitsLoss,
+        weights: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        loss = bce(logits, targets)
+        if weights is not None:
+            per_elem = nn.functional.binary_cross_entropy_with_logits(
+                logits, targets, reduction="none"
+            )
+            per_row = torch.mean(per_elem, dim=1)
+            loss = torch.sum(per_row * weights) / torch.clamp(torch.sum(weights), min=1e-8)
+        else:
+            loss = bce(logits, targets)
         if self.monotonicity_penalty > 0.0 and logits.shape[1] > 1:
             probs = torch.sigmoid(logits)
             # Penalize upward violations where P(Delta >= k_{j+1}) > P(Delta >= k_j)
@@ -112,7 +120,12 @@ class LadderMLPModel(BaseLadderModel):
             loss = loss + self.monotonicity_penalty * torch.mean(violations.pow(2))
         return loss
 
-    def fit(self, X: np.ndarray, y_deltas: np.ndarray) -> LadderMLPModel:
+    def fit(
+        self,
+        X: np.ndarray,
+        y_deltas: np.ndarray,
+        sample_weight: np.ndarray | None = None,
+    ) -> LadderMLPModel:
         """Fit the PyTorch MLP on feature matrix X (N, D) and realized deltas y_deltas (N,)."""
         X_arr = np.asarray(X, dtype=np.float64)
         y_arr = np.asarray(y_deltas, dtype=np.float64)
@@ -120,6 +133,13 @@ class LadderMLPModel(BaseLadderModel):
             raise ValueError(f"X must be 2D, got shape {X_arr.shape}")
         if len(y_arr) != X_arr.shape[0]:
             raise ValueError("X and y_deltas must have the same number of samples")
+        w_arr = (
+            np.asarray(sample_weight, dtype=np.float32)
+            if sample_weight is not None
+            else np.ones(X_arr.shape[0], dtype=np.float32)
+        )
+        if len(w_arr) != X_arr.shape[0]:
+            raise ValueError("sample_weight must have the same length as X")
 
         torch.manual_seed(self.random_state)
         np.random.seed(self.random_state)
@@ -130,10 +150,10 @@ class LadderMLPModel(BaseLadderModel):
 
         if use_val:
             split_idx = n_samples - n_val
-            X_tr_raw, y_tr_raw = X_arr[:split_idx], y_arr[:split_idx]
+            X_tr_raw, y_tr_raw, w_tr = X_arr[:split_idx], y_arr[:split_idx], w_arr[:split_idx]
             X_val_raw, y_val_raw = X_arr[split_idx:], y_arr[split_idx:]
         else:
-            X_tr_raw, y_tr_raw = X_arr, y_arr
+            X_tr_raw, y_tr_raw, w_tr = X_arr, y_arr, w_arr
             X_val_raw, y_val_raw = None, None
 
         # Fit standardization strictly on the training split to prevent leakage
@@ -153,7 +173,11 @@ class LadderMLPModel(BaseLadderModel):
             dropout=self.dropout,
         ).to(self.device)
 
-        dataset = TensorDataset(torch.from_numpy(X_tr_norm), torch.from_numpy(y_tr_targets))
+        dataset = TensorDataset(
+            torch.from_numpy(X_tr_norm),
+            torch.from_numpy(y_tr_targets),
+            torch.from_numpy(w_tr),
+        )
         loader = DataLoader(dataset, batch_size=min(self.batch_size, len(dataset)), shuffle=True)
 
         optimizer = torch.optim.AdamW(
@@ -201,12 +225,13 @@ class LadderMLPModel(BaseLadderModel):
             self._model.train()
             epoch_train_loss = 0.0
             n_batches = 0
-            for xb, yb in loader:
+            for xb, yb, wb in loader:
                 xb = xb.to(self.device)
                 yb = yb.to(self.device)
+                wb = wb.to(self.device)
                 optimizer.zero_grad()
                 logits = self._model(xb)
-                loss = self._compute_loss(logits, yb, bce)
+                loss = self._compute_loss(logits, yb, bce, weights=wb)
                 loss.backward()
                 optimizer.step()
                 epoch_train_loss += float(loss.item())

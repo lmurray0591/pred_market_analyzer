@@ -19,11 +19,37 @@ from src.models.base import (
     survival_to_pmf,
 )
 from src.models.benchmark_feed import BenchmarkDistributionAdapter, NBMStationBulletinParser
-from src.models.ensemble import LogOddsEnsemble, evaluate_calibration
+from src.models.ensemble import (
+    LogOddsEnsemble,
+    evaluate_calibration,
+    randomized_pit_diagnostics,
+    reliability_curve,
+)
 from src.models.ladder_xgb import LadderXGBModel
 from src.models.nn_model import LadderMLPModel
 from src.models.parametric_normal import HeteroscedasticNormalModel
 from src.schemas import ForecastDistribution
+
+
+def compute_recency_weights(
+    timestamps: list[datetime],
+    half_life_days: float = 365.0,
+) -> np.ndarray:
+    """Compute normalized exponential recency weights exp(-ln(2) * age_days / half_life_days).
+
+    Preserves multi-year seasonal coverage while giving higher weight to recent NWP model
+    versions (e.g., HRRR v4 / NBM v4.2 bias shifts).
+    """
+    if not timestamps:
+        return np.empty(0, dtype=np.float64)
+    if half_life_days <= 0.0:
+        raise ValueError("half_life_days must be strictly positive")
+    ts_sec = np.array([dt.timestamp() for dt in timestamps], dtype=np.float64)
+    latest = float(np.max(ts_sec))
+    age_days = np.maximum(0.0, (latest - ts_sec) / 86400.0)
+    raw = np.exp(-np.log(2.0) * age_days / float(half_life_days))
+    mean_w = float(np.mean(raw))
+    return raw / mean_w if mean_w > 1e-12 else np.ones_like(raw)
 
 
 def interpolate_survival_to_deltas(
@@ -152,6 +178,7 @@ def train_station_bundle(
     calibration_splits: int = 4,
     walk_forward_splits: int = 3,
     include_parametric: bool = True,
+    recency_half_life_days: float | None = 365.0,
     ensemble_objective: str = "crps",
     random_state: int = 42,
 ) -> StationModelBundle:
@@ -166,6 +193,7 @@ def train_station_bundle(
     refs = np.array([s.live.actual_value for s in snapshots], dtype=np.float64)
     day_col = builder.feature_names.index("is_daytime")
     regimes = np.where(X[:, day_col] >= 0.5, "day", "night")
+    timestamps = [s.target_time for s in snapshots]
 
     # Multi-fold expanding walk-forward CV: train on [0:cut], validate strictly on future [cut:end]
     n_wf = max(1, min(int(walk_forward_splits), max(1, (n - 40) // 20)))
@@ -186,6 +214,11 @@ def train_station_bundle(
 
         X_tr, y_tr = X[:tr_end], y[:tr_end]
         X_va = X[tr_end:va_end]
+        w_tr = (
+            compute_recency_weights(timestamps[:tr_end], half_life_days=recency_half_life_days)
+            if recency_half_life_days is not None
+            else None
+        )
 
         fold_xgb = LadderXGBModel(
             deltas=deltas,
@@ -197,6 +230,7 @@ def train_station_bundle(
             y_tr,
             calibrate_temperature=(len(X_tr) >= calibration_splits * 4),
             calibration_splits=calibration_splits,
+            sample_weight=w_tr,
         )
         last_xgb_temp = fold_xgb.temperature
 
@@ -205,7 +239,7 @@ def train_station_bundle(
             epochs=mlp_epochs,
             patience=mlp_patience,
             random_state=random_state + fold_idx,
-        ).fit(X_tr, y_tr)
+        ).fit(X_tr, y_tr, sample_weight=w_tr)
 
         oof_indices.append(np.arange(tr_end, va_end))
         oof_xgb_list.append(fold_xgb.predict_survival(X_va))
@@ -216,7 +250,7 @@ def train_station_bundle(
                 deltas=deltas,
                 mean_xgb_params=xgb_params,
                 random_state=random_state + fold_idx,
-            ).fit(X_tr, y_tr)
+            ).fit(X_tr, y_tr, sample_weight=w_tr)
             oof_param_list.append(fold_param.predict_survival(X_va))
 
     oof_idx = np.concatenate(oof_indices)
@@ -248,29 +282,56 @@ def train_station_bundle(
         min_regime_samples=15,
     )
 
-    surv_blend_oof, _ = ensemble.blend_survival_arrays(oof_components, regimes=regimes_oof)
+    surv_blend_oof, pmf_blend_oof = ensemble.blend_survival_arrays(
+        oof_components, regimes=regimes_oof
+    )
     cal_oof = evaluate_calibration(surv_blend_oof, deltas, y_oof)
+    cal_nbm = evaluate_calibration(surv_nbm_oof, deltas, y_oof)
+    rel_diag = reliability_curve(surv_blend_oof, deltas, y_oof)
+    pit_diag = randomized_pit_diagnostics(pmf_blend_oof, deltas, y_oof, seed=random_state)
 
-    # Refit final production models on 100% of available historical data
+    regime_metrics: dict[str, dict[str, float]] = {}
+    for label in ("day", "night"):
+        mask = regimes_oof == label
+        if int(np.sum(mask)) >= 5:
+            rc = evaluate_calibration(surv_blend_oof[mask], deltas, y_oof[mask])
+            regime_metrics[label] = {
+                "n": int(np.sum(mask)),
+                "brier": round(rc.brier_score, 4),
+                "crps": round(rc.crps, 4),
+            }
+
+    # Refit final production models on 100% of available historical data with recency weights
+    w_full = (
+        compute_recency_weights(timestamps, half_life_days=recency_half_life_days)
+        if recency_half_life_days is not None
+        else None
+    )
     final_xgb = LadderXGBModel(
         deltas=deltas,
         xgb_params=xgb_params,
         temperature=last_xgb_temp,
         random_state=random_state,
-    ).fit(X, y)
+    ).fit(X, y, sample_weight=w_full)
     final_mlp = LadderMLPModel(
         deltas=deltas,
         epochs=mlp_epochs,
         patience=mlp_patience,
         random_state=random_state,
-    ).fit(X, y)
+    ).fit(X, y, sample_weight=w_full)
     final_param: HeteroscedasticNormalModel | None = None
     if include_parametric:
         final_param = HeteroscedasticNormalModel(
             deltas=deltas,
             mean_xgb_params=xgb_params,
             random_state=random_state,
-        ).fit(X, y)
+        ).fit(X, y, sample_weight=w_full)
+
+    bss_vs_nbm = (
+        1.0 - (cal_oof.brier_score / cal_nbm.brier_score)
+        if cal_nbm.brier_score > 1e-12
+        else 0.0
+    )
 
     return StationModelBundle(
         station_id=station_id.upper(),
@@ -285,13 +346,19 @@ def train_station_bundle(
             "n_samples": n,
             "walk_forward_splits": len(oof_indices),
             "oof_samples": int(len(oof_idx)),
+            "recency_half_life_days": recency_half_life_days,
             "xgb_temperature": final_xgb.temperature,
             "parametric_sigma_scale": final_param.sigma_scale_ if final_param else None,
             "mlp_best_epoch": final_mlp.best_epoch_,
             "mlp_best_val_loss": final_mlp.best_val_loss_,
             "oof_brier": cal_oof.brier_score,
+            "oof_nbm_brier": cal_nbm.brier_score,
+            "oof_bss_vs_nbm": round(bss_vs_nbm, 4),
             "oof_crps": cal_oof.crps,
             "oof_log_loss": cal_oof.log_loss,
+            "oof_ece": rel_diag["ece"],
+            "oof_pit": pit_diag,
+            "oof_regime_metrics": regime_metrics,
             "ensemble_weights": dict(ensemble.weights),
             "ensemble_regime_weights": dict(ensemble.regime_weights),
         },

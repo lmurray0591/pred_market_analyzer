@@ -83,7 +83,12 @@ class HeteroscedasticNormalModel(BaseLadderModel):
         self.oof_nll_: float | None = None
         self._is_fitted = False
 
-    def fit(self, X: np.ndarray, y_deltas: np.ndarray) -> HeteroscedasticNormalModel:
+    def fit(
+        self,
+        X: np.ndarray,
+        y_deltas: np.ndarray,
+        sample_weight: np.ndarray | None = None,
+    ) -> HeteroscedasticNormalModel:
         """Fit mean model, OOF-residual log-variance model, and post-training sigma scale."""
         X_arr = np.asarray(X, dtype=np.float64)
         y_arr = np.asarray(y_deltas, dtype=np.float64)
@@ -91,6 +96,11 @@ class HeteroscedasticNormalModel(BaseLadderModel):
             raise ValueError(f"X must be 2D, got shape {X_arr.shape}")
         if len(y_arr) != X_arr.shape[0]:
             raise ValueError("X and y_deltas must have the same number of samples")
+        w_arr: np.ndarray | None = None
+        if sample_weight is not None:
+            w_arr = np.asarray(sample_weight, dtype=np.float64)
+            if len(w_arr) != X_arr.shape[0]:
+                raise ValueError("sample_weight must have the same length as X")
 
         n = X_arr.shape[0]
         n_splits = min(self.oof_splits, max(2, n // 15))
@@ -106,7 +116,11 @@ class HeteroscedasticNormalModel(BaseLadderModel):
             m_params = dict(self.mean_xgb_params)
             m_params["random_state"] = self.random_state + fold_idx
             reg = XGBRegressor(**m_params)
-            reg.fit(X_arr[train_idx], y_arr[train_idx])
+            reg.fit(
+                X_arr[train_idx],
+                y_arr[train_idx],
+                sample_weight=w_arr[train_idx] if w_arr is not None else None,
+            )
             oof_mu[val_idx] = reg.predict(X_arr[val_idx])
 
         # Stage 2: OOF log-variance predictions for post-training sigma calibration
@@ -120,7 +134,11 @@ class HeteroscedasticNormalModel(BaseLadderModel):
             v_params = dict(self.var_xgb_params)
             v_params["random_state"] = self.random_state + 100 + fold_idx
             v_reg = XGBRegressor(**v_params)
-            v_reg.fit(X_arr[train_idx], log_sq_resid[train_idx])
+            v_reg.fit(
+                X_arr[train_idx],
+                log_sq_resid[train_idx],
+                sample_weight=w_arr[train_idx] if w_arr is not None else None,
+            )
             raw_sig = np.exp(0.5 * v_reg.predict(X_arr[val_idx]))
             oof_sigma[val_idx] = np.clip(raw_sig, self.min_std, self.max_std)
 
@@ -136,11 +154,11 @@ class HeteroscedasticNormalModel(BaseLadderModel):
         # Fit final full-data mean and log-variance models
         m_final = dict(self.mean_xgb_params)
         m_final["random_state"] = self.random_state
-        self._mean_model = XGBRegressor(**m_final).fit(X_arr, y_arr)
+        self._mean_model = XGBRegressor(**m_final).fit(X_arr, y_arr, sample_weight=w_arr)
 
         v_final = dict(self.var_xgb_params)
         v_final["random_state"] = self.random_state + 100
-        self._log_var_model = XGBRegressor(**v_final).fit(X_arr, log_sq_resid)
+        self._log_var_model = XGBRegressor(**v_final).fit(X_arr, log_sq_resid, sample_weight=w_arr)
 
         self._is_fitted = True
         return self

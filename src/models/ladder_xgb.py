@@ -78,6 +78,7 @@ class LadderXGBModel(BaseLadderModel):
         calibrate_temperature: bool = False,
         calibration_splits: int = 5,
         calibration_objective: str = "log_loss",
+        sample_weight: np.ndarray | None = None,
     ) -> LadderXGBModel:
         """Fit N independent binary XGBoost classifiers, one per threshold rung k.
 
@@ -90,6 +91,11 @@ class LadderXGBModel(BaseLadderModel):
             raise ValueError(f"X must be 2D, got shape {X_arr.shape}")
         if len(y_arr) != X_arr.shape[0]:
             raise ValueError("X and y_deltas must have the same number of samples")
+        w_arr: np.ndarray | None = None
+        if sample_weight is not None:
+            w_arr = np.asarray(sample_weight, dtype=np.float64)
+            if len(w_arr) != X_arr.shape[0]:
+                raise ValueError("sample_weight must have the same length as X")
 
         if calibrate_temperature:
             self.calibrate_temperature(
@@ -97,6 +103,7 @@ class LadderXGBModel(BaseLadderModel):
                 y_arr,
                 n_splits=calibration_splits,
                 objective=calibration_objective,
+                sample_weight=w_arr,
             )
 
         self._estimators.clear()
@@ -113,7 +120,7 @@ class LadderXGBModel(BaseLadderModel):
             params = dict(self.xgb_params)
             params["random_state"] = self.random_state + idx
             clf = XGBClassifier(**params)
-            clf.fit(X_arr, y_bin)
+            clf.fit(X_arr, y_bin, sample_weight=w_arr)
             self._estimators[k] = clf
 
         self._is_fitted = True
@@ -167,6 +174,7 @@ class LadderXGBModel(BaseLadderModel):
         objective: str = "log_loss",
         min_temp: float = 0.25,
         max_temp: float = 4.0,
+        sample_weight: np.ndarray | None = None,
     ) -> float:
         """Estimate and set logit temperature via contiguous time-ordered out-of-fold CV."""
         X_arr = np.asarray(X, dtype=np.float64)
@@ -186,6 +194,7 @@ class LadderXGBModel(BaseLadderModel):
         for fold_idx in range(n_splits):
             val_idx = fold_indices[fold_idx]
             train_idx = np.concatenate([fold_indices[j] for j in range(n_splits) if j != fold_idx])
+            fold_w = sample_weight[train_idx] if sample_weight is not None else None
             fold_model = LadderXGBModel(
                 deltas=self.deltas,
                 xgb_params=dict(self.xgb_params),
@@ -193,7 +202,7 @@ class LadderXGBModel(BaseLadderModel):
                 laplace_alpha=self.laplace_alpha,
                 random_state=self.random_state + 100 * fold_idx,
             )
-            fold_model.fit(X_arr[train_idx], y_arr[train_idx])
+            fold_model.fit(X_arr[train_idx], y_arr[train_idx], sample_weight=fold_w)
             oof_raw[val_idx] = fold_model.predict_raw_survival(X_arr[val_idx])
 
         return self.calibrate_temperature_from_oof(
