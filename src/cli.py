@@ -233,6 +233,18 @@ def _build_parser() -> argparse.ArgumentParser:
         default=0,
         help="Optional cycle limit for live-daemon (0 runs continuously 24/7).",
     )
+    parser.add_argument(
+        "--overnight-only",
+        action="store_true",
+        default=False,
+        help="Restrict hourly live-daemon scans to the steady overnight window (02:00-12:00 UTC).",
+    )
+    parser.add_argument(
+        "--open-snipe-only",
+        action="store_true",
+        default=False,
+        help="Restrict hourly live-daemon scans to the first 90 seconds after :00 market open.",
+    )
     return parser
 
 
@@ -1054,6 +1066,8 @@ async def run_live_daemon(
     max_cycles: int,
     credentials: KalshiCredentials,
     config: SniperConfig,
+    overnight_only: bool = False,
+    open_snipe_only: bool = False,
 ) -> None:
     """Autonomous 24/7 multi-city sniper & dynamic maker-quote daemon for local Apple Silicon."""
     config.validate_live_authorization(has_credentials=credentials.is_configured)
@@ -1115,9 +1129,21 @@ async def run_live_daemon(
 
         # 2. Avoid quoting stale orders in the final 4 minutes before `:00` hourly close
         minute_of_hour = cycle_start.minute
+        sec_of_hour = minute_of_hour * 60 + cycle_start.second
         in_blackout = minute_of_hour >= 56
+        in_overnight = 2 <= cycle_start.hour < 12
+        in_open_snipe = sec_of_hour <= 90
 
         for series in series_list:
+            if not is_daily_series(series):
+                if overnight_only and not in_overnight:
+                    print(
+                        f"  Skipping hourly {series} (outside 02:00-12:00 UTC overnight window)"
+                    )
+                    continue
+                if open_snipe_only and not in_open_snipe:
+                    print(f"  Skipping hourly {series} (outside :00:00-:01:30 open-snipe window)")
+                    continue
             if in_blackout and not is_daily_series(series):
                 if not daemon_config.is_dry_run:
                     cleanup = KalshiAdapter(credentials=credentials, dry_run=False)
@@ -1184,12 +1210,12 @@ def main() -> None:
         args.max_price if args.max_price is not None else (0.70 if is_real_kalshi_exec else 0.98)
     )
     max_edge_cap = (
-        args.max_net_edge if args.max_net_edge is not None else (0.45 if is_real_kalshi_exec else 1.0)
+        args.max_net_edge if args.max_net_edge is not None else (0.22 if is_real_kalshi_exec else 1.0)
     )
     mkt_prior_w = (
         args.market_prior_weight
         if args.market_prior_weight is not None
-        else (0.20 if is_real_kalshi_exec else 0.0)
+        else (0.45 if is_real_kalshi_exec else 0.0)
     )
     p_floor = 0.04 if is_real_kalshi_exec else 0.0
     p_ceil = 0.96 if is_real_kalshi_exec else 1.0
@@ -1264,6 +1290,8 @@ def main() -> None:
                 max_cycles=args.max_cycles,
                 credentials=creds,
                 config=config,
+                overnight_only=args.overnight_only,
+                open_snipe_only=args.open_snipe_only,
             )
         )
     else:

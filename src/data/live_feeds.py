@@ -212,6 +212,49 @@ class AviationWeatherMETARClient:
         except Exception:
             return None
 
+    async def _fetch_iem_latest(
+        self, client: httpx.AsyncClient, station_id: str
+    ) -> tuple[datetime, float, float | None, float | None, float | None] | None:
+        """Fetch latest sub-hourly ASOS observation from IEM currents.json."""
+        code = station_id.upper()
+        asos = code[1:] if len(code) == 4 and code.startswith("K") else code
+        url = f"https://mesonet.agron.iastate.edu/api/1/currents.json?station={asos}"
+        try:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            rows = resp.json().get("data") or []
+            if not isinstance(rows, list) or not rows:
+                return None
+            row = rows[0]
+            ts_raw = row.get("utc_valid")
+            tmpf = row.get("tmpf")
+            if not isinstance(ts_raw, str) or not isinstance(tmpf, (int, float)):
+                return None
+            obs_dt = _parse_iso_utc(ts_raw)
+            dwpf = row.get("dwpf")
+            sknt = row.get("sknt")
+            return (
+                obs_dt,
+                round(float(tmpf), 2),
+                round(float(dwpf), 2) if isinstance(dwpf, (int, float)) else None,
+                round(float(sknt), 2) if isinstance(sknt, (int, float)) else None,
+                None,
+            )
+        except Exception:
+            return None
+
+    async def _fetch_freshest_subhourly(
+        self, client: httpx.AsyncClient, station_id: str
+    ) -> tuple[datetime, float, float | None, float | None, float | None] | None:
+        """Race NWS /observations/latest against IEM currents.json and return the newest reading."""
+        nws_res, iem_res = await asyncio.gather(
+            self._fetch_nws_latest(client, station_id),
+            self._fetch_iem_latest(client, station_id),
+        )
+        if nws_res is not None and iem_res is not None:
+            return nws_res if nws_res[0] >= iem_res[0] else iem_res
+        return nws_res or iem_res
+
     async def fetch_latest(self, station_id: str, hours: int = 6) -> LiveSensorReading:
         """Fetch latest METAR reading plus recent chronological temperatures for lag features."""
         params = {"ids": station_id.upper(), "hours": str(hours), "format": "json"}
@@ -224,7 +267,7 @@ class AviationWeatherMETARClient:
             ) as client:
                 resp, nws_latest = await asyncio.gather(
                     _get_with_retry(client, self.base_url, params=params),
-                    self._fetch_nws_latest(client, station_id),
+                    self._fetch_freshest_subhourly(client, station_id),
                 )
         resp.raise_for_status()
         records = resp.json()
@@ -271,7 +314,7 @@ class AviationWeatherMETARClient:
             async with httpx.AsyncClient(
                 timeout=self.timeout, headers=DEFAULT_HTTP_HEADERS
             ) as client:
-                nws_coros = [self._fetch_nws_latest(client, s) for s in constituents]
+                nws_coros = [self._fetch_freshest_subhourly(client, s) for s in constituents]
                 resp, nws_tuple = await asyncio.gather(
                     _get_with_retry(client, self.base_url, params=params),
                     asyncio.gather(*nws_coros),
