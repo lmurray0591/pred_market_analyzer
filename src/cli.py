@@ -20,6 +20,7 @@ from src.data.feeds import SyntheticWeatherGenerator
 from src.data.historical import HistoricalDatasetBuilder
 from src.data.live_feeds import PublicNOAAWeatherFeed, resolve_station
 from src.data.quality import ShadowAuditLogger, validate_feature_snapshot
+from src.data.shadow_eval import evaluate_shadow_log_file
 from src.execution.adapter import KalshiAdapter, PaperExchangeAdapter
 from src.execution.edge import EdgeCalculator, KalshiFeeModel
 from src.execution.sniper import OpeningQuoteSniper
@@ -57,7 +58,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "command",
-        choices=["backtest", "snipe-demo", "live-dry-run", "train-station"],
+        choices=["backtest", "snipe-demo", "live-dry-run", "train-station", "evaluate-shadow"],
         default="backtest",
         nargs="?",
         help="Execution workflow to run (default: backtest).",
@@ -661,6 +662,49 @@ async def run_live_dry_run(
         )
 
 
+async def run_evaluate_shadow(
+    shadow_log_path: str | Path,
+    contracts_per_signal: int = 1,
+) -> None:
+    """Score logged live shadow predictions against settled IEM ASOS METARs."""
+    report = await evaluate_shadow_log_file(
+        log_path=shadow_log_path,
+        contracts_per_signal=contracts_per_signal,
+    )
+    print(f"=== Shadow Audit Evaluation ({shadow_log_path}) ===")
+    print(
+        f"Events  : {report.settled_events} settled / {report.total_logged_events} logged "
+        f"({report.pending_events} pending)"
+    )
+    print(
+        f"Signals : {report.signals_evaluated} triggered ({contracts_per_signal} ct/signal) | "
+        f"Win Rate: {report.win_rate:.1%}"
+    )
+    print(
+        f"P&L     : Gross ${report.gross_pnl_usd:+,.2f} | Fees ${report.total_fees_usd:,.2f} | "
+        f"Net ${report.net_pnl_usd:+,.2f}"
+    )
+    if report.model_brier_score is not None and report.market_mid_brier_score is not None:
+        bss_str = f"{report.bss_vs_market:+.3f}" if report.bss_vs_market is not None else "n/a"
+        print(
+            f"Brier   : Model={report.model_brier_score:.4f} | "
+            f"Kalshi Mid={report.market_mid_brier_score:.4f} | BSS vs Market={bss_str}"
+        )
+    if report.disagreement_corr_pearson is not None:
+        print(
+            f"Disagree: Pearson r={report.disagreement_corr_pearson:+.4f} | "
+            f"Spearman rho={report.disagreement_corr_spearman:+.4f}"
+        )
+    if report.per_station:
+        print("\nPer-Station Breakdown:")
+        for st_id, st in report.per_station.items():
+            print(
+                f"  {st_id}: events={st['events']} | signals={st['signals']} | "
+                f"win={st['win_rate']:.1%} | net=${st['net_pnl_usd']:+,.2f} | "
+                f"model_brier={st['model_brier']} vs mkt_brier={st['market_brier']}"
+            )
+
+
 def main() -> None:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
@@ -705,6 +749,13 @@ def main() -> None:
                 use_synthetic=args.synthetic,
                 n_synthetic_events=args.events,
                 recency_half_life_days=args.recency_half_life_days,
+            )
+        )
+    elif args.command == "evaluate-shadow":
+        asyncio.run(
+            run_evaluate_shadow(
+                shadow_log_path=args.shadow_log or "logs/shadow_audit.jsonl",
+                contracts_per_signal=args.max_lots,
             )
         )
     else:

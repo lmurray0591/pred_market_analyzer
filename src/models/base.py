@@ -9,7 +9,23 @@ import numpy as np
 
 from src.schemas import ForecastDistribution
 
-DEFAULT_DELTAS: tuple[float, ...] = (-4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0)
+DEFAULT_DELTAS: tuple[float, ...] = (
+    -6.0,
+    -5.0,
+    -4.0,
+    -3.0,
+    -2.0,
+    -1.0,
+    0.0,
+    1.0,
+    2.0,
+    3.0,
+    4.0,
+    5.0,
+    6.0,
+    7.0,
+    8.0,
+)
 
 
 def _pava_non_increasing_1d(y: np.ndarray) -> np.ndarray:
