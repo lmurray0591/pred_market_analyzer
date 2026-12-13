@@ -15,12 +15,23 @@ from src.backtest.engine import (
     HistoricalEventReplay,
     build_synthetic_opening_books,
 )
+from src.data.daily_feeds import OpenMeteoMultiModelDailyClient
 from src.data.features import DisagreementFeatureBuilder
 from src.data.feeds import SyntheticWeatherGenerator
 from src.data.historical import HistoricalDatasetBuilder
-from src.data.live_feeds import PublicNOAAWeatherFeed, resolve_station
+from src.data.live_feeds import (
+    AviationWeatherMETARClient,
+    IEMFiveMinuteASOSClient,
+    PublicNOAAWeatherFeed,
+    resolve_station,
+)
 from src.data.quality import ShadowAuditLogger, validate_feature_snapshot
 from src.data.shadow_eval import evaluate_shadow_log_file
+from src.models.daily import (
+    DEFAULT_DAILY_DELTAS,
+    DailyTargetType,
+    apply_intraday_extreme_truncation,
+)
 from src.execution.adapter import KalshiAdapter, PaperExchangeAdapter
 from src.execution.edge import EdgeCalculator, KalshiFeeModel
 from src.execution.sniper import OpeningQuoteSniper
@@ -58,7 +69,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "command",
-        choices=["backtest", "snipe-demo", "live-dry-run", "train-station", "evaluate-shadow"],
+        choices=[
+            "backtest",
+            "snipe-demo",
+            "live-dry-run",
+            "daily-dry-run",
+            "train-station",
+            "evaluate-shadow",
+        ],
         default="backtest",
         nargs="?",
         help="Execution workflow to run (default: backtest).",
@@ -705,6 +723,151 @@ async def run_evaluate_shadow(
             )
 
 
+async def run_daily_dry_run(
+    series_or_station: str,
+    explicit_event_id: str,
+    polls: int,
+    poll_interval: float,
+    config: SniperConfig,
+) -> None:
+    """Run OpeningQuoteSniper in DRY-RUN on live Kalshi daily high bracket/threshold markets."""
+    if not config.is_dry_run:
+        raise PermissionError("daily-dry-run command is restricted to DRY-RUN paper trading mode")
+
+    station = resolve_station(series_or_station)
+    daily_series = station.kalshi_daily_high_series or station.kalshi_hourly_series
+    adapter = KalshiAdapter(
+        dry_run=True,
+        fee_model=KalshiFeeModel(),
+        poll_interval_seconds=poll_interval,
+        max_polls=max(1, polls),
+    )
+
+    await adapter.connect()
+    try:
+        event_id = explicit_event_id.strip().upper()
+        if not event_id:
+            open_events = await adapter.fetch_open_events_for_series(
+                daily_series, include_brackets=True
+            )
+            if not open_events:
+                raise RuntimeError(
+                    f"No open Kalshi daily ladder events found for series '{daily_series}'."
+                )
+            event_id = open_events[0]
+
+        rungs = await adapter.fetch_event_rungs(event_id, include_brackets=True)
+        if not rungs:
+            raise RuntimeError(f"No open rungs/brackets found for Kalshi event '{event_id}'.")
+
+        open_time = rungs[0].open_time or datetime.now(UTC)
+        close_time = rungs[0].close_time or (open_time + timedelta(hours=12))
+        target_date = close_time.date()
+
+        try:
+            metar = await AviationWeatherMETARClient().fetch_latest(station.station_id, hours=12)
+        except Exception:
+            metar = await IEMFiveMinuteASOSClient().fetch_latest(station.station_id)
+
+        fcst = await OpenMeteoMultiModelDailyClient().fetch_daily_forecasts(
+            station.station_id,
+            target_date=target_date,
+            target_type=DailyTargetType.DAILY_HIGH,
+        )
+        obs_max_so_far = max([metar.actual_value, *metar.recent_values])
+        daily_snap = OpenMeteoMultiModelDailyClient.to_daily_snapshot(
+            event_id=event_id,
+            station=station,
+            forecast=fcst,
+            current_temp=metar.actual_value,
+            observed_extreme_so_far=obs_max_so_far,
+            hours_remaining_in_day=max(0.0, (close_time - datetime.now(UTC)).total_seconds() / 3600.0),
+        )
+
+        # CLI-bias-adjusted multi-model consensus normal + intraday T_max truncation
+        ref_val = float(round(daily_snap.baseline_daily_forecast))
+        adj_mean = daily_snap.baseline_daily_forecast + daily_snap.cli_peak_bias_f
+        raw_dist = GaussianBenchmarkAdapter(
+            mean=adj_mean,
+            std=daily_snap.nbm_daily_std,
+            continuity_correction=0.5,
+            source_name="daily_multimodel_cli",
+        ).to_distribution(
+            event_id=event_id,
+            reference_value=ref_val,
+            deltas=list(DEFAULT_DAILY_DELTAS),
+        )
+        blended_dist = apply_intraday_extreme_truncation(
+            raw_dist,
+            observed_extreme=obs_max_so_far,
+            target_type=DailyTargetType.DAILY_HIGH,
+        )
+
+        print(f"=== Live Daily High Dry-Run (HRRR+NBM+ECMWF+GFS + CLI Bias + T_max Truncation) ===")
+        print(f"Station : {station.station_id} ({station.name}) | Series: {daily_series}")
+        print(f"Event   : {event_id} | Target Date: {target_date}")
+        print(
+            f"Live METAR : {metar.actual_value:.2f}°F | Obs Max So Far: {obs_max_so_far:.2f}°F"
+        )
+        print(
+            f"Daily NWP  : HRRR={fcst.hrrr_f}°F | NBM={fcst.nbm_f}°F | "
+            f"ECMWF={fcst.ecmwf_f}°F | GFS={fcst.gfs_f}°F | "
+            f"Consensus+CLI={adj_mean:.2f}°F (std={daily_snap.nbm_daily_std:.2f}°F)"
+        )
+
+        initial_snaps: list[OrderbookSnapshot] = await asyncio.gather(
+            *(adapter.fetch_orderbook(r.market_id, r.event_id, r.threshold) for r in rungs)
+        )
+        edge_calc = EdgeCalculator(fee_model=adapter.fee_model, risk_limits=config.risk_limits)
+
+        print(
+            "\nContract       | Ticker                         |  Bid (Sz)  |  Ask (Sz)  | "
+            "Model  | Signal"
+        )
+        print("-" * 96)
+        for rung, snap in zip(rungs, initial_snaps, strict=True):
+            snap_c = snap.model_copy(
+                update={
+                    "contract_type": rung.contract_type,
+                    "upper_threshold": rung.upper_threshold,
+                }
+            )
+            p_mod = blended_dist.prob_for_contract(
+                contract_type=rung.contract_type,
+                threshold=rung.threshold,
+                upper_threshold=rung.upper_threshold,
+            )
+            if rung.contract_type.value == "between":
+                lbl = f"{rung.threshold:3.0f}-{rung.upper_threshold:3.0f}°"
+            elif rung.contract_type.value == "at_or_below":
+                lbl = f"<={rung.threshold:4.0f}°"
+            else:
+                lbl = f">={rung.threshold:4.0f}°"
+
+            bid_str = (
+                f"{snap_c.best_bid:4.2f}({snap_c.best_bid_size:4d})"
+                if snap_c.best_bid is not None
+                else "    -     "
+            )
+            ask_str = (
+                f"{snap_c.best_ask:4.2f}({snap_c.best_ask_size:4d})"
+                if snap_c.best_ask is not None
+                else "    -     "
+            )
+            sig = edge_calc.evaluate_rung(snap_c, p_mod) if p_mod is not None else None
+            sig_str = (
+                f"{sig.side.value.upper()} +{sig.net_edge:.1%} @ {sig.executable_price:.2f}"
+                if sig is not None
+                else "-"
+            )
+            print(
+                f"{lbl:<14s} | {rung.market_id:<30s} | {bid_str} | {ask_str} | "
+                f"{_format_prob(p_mod)} | {sig_str}"
+            )
+    finally:
+        await adapter.disconnect()
+
+
 def main() -> None:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
@@ -713,7 +876,9 @@ def main() -> None:
     args = _build_parser().parse_args()
 
     mode = TradingMode.DRY_RUN if args.dry_run else TradingMode.LIVE
-    snipe_window = args.snipe_window if args.command == "live-dry-run" else 900.0
+    snipe_window = (
+        args.snipe_window if args.command in ("live-dry-run", "daily-dry-run") else 900.0
+    )
     limits = RiskLimits(
         max_lots_per_trade=args.max_lots,
         max_lots_per_rung=args.max_lots,
@@ -723,9 +888,9 @@ def main() -> None:
         snipe_window_seconds=snipe_window,
     )
     config = SniperConfig(
-        exchange=ExchangeName.KALSHI if args.command == "live-dry-run" else (
-            ExchangeName.PAPER if mode == TradingMode.DRY_RUN else ExchangeName.KALSHI
-        ),
+        exchange=ExchangeName.KALSHI
+        if args.command in ("live-dry-run", "daily-dry-run")
+        else (ExchangeName.PAPER if mode == TradingMode.DRY_RUN else ExchangeName.KALSHI),
         mode=mode,
         confirm_live_trading=(args.confirm_live_trading == LIVE_TRADING_CONFIRMATION_PHRASE),
         live_confirmation_phrase=args.confirm_live_trading,
@@ -756,6 +921,16 @@ def main() -> None:
             run_evaluate_shadow(
                 shadow_log_path=args.shadow_log or "logs/shadow_audit.jsonl",
                 contracts_per_signal=args.max_lots,
+            )
+        )
+    elif args.command == "daily-dry-run":
+        asyncio.run(
+            run_daily_dry_run(
+                series_or_station=args.series,
+                explicit_event_id=args.event_id,
+                polls=args.polls,
+                poll_interval=args.poll_interval,
+                config=config,
             )
         )
     else:

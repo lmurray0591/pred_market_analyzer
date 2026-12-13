@@ -49,7 +49,7 @@ DEFAULT_HTTP_HEADERS = {"User-Agent": "pred-market-analyzer/0.1 (probabilistic-r
 
 
 class WeatherStation(BaseModel):
-    """Metadata mapping an ICAO weather station to its coordinates and Kalshi hourly series."""
+    """Metadata mapping an ICAO weather station to its coordinates and Kalshi series."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -58,6 +58,7 @@ class WeatherStation(BaseModel):
     latitude: float = Field(..., ge=-90.0, le=90.0)
     longitude: float = Field(..., ge=-180.0, le=180.0)
     kalshi_hourly_series: str
+    kalshi_daily_high_series: str = ""
 
 
 DEFAULT_STATIONS: dict[str, WeatherStation] = {
@@ -67,6 +68,7 @@ DEFAULT_STATIONS: dict[str, WeatherStation] = {
         latitude=33.9425,
         longitude=-118.4081,
         kalshi_hourly_series="KXTEMPLAXHS",
+        kalshi_daily_high_series="KXHIGHLAX",
     ),
     "KNYC": WeatherStation(
         station_id="KNYC",
@@ -74,6 +76,7 @@ DEFAULT_STATIONS: dict[str, WeatherStation] = {
         latitude=40.7789,
         longitude=-73.9692,
         kalshi_hourly_series="KXTEMPNYCHS",
+        kalshi_daily_high_series="KXHIGHNY",
     ),
     "KORD": WeatherStation(
         station_id="KORD",
@@ -81,6 +84,7 @@ DEFAULT_STATIONS: dict[str, WeatherStation] = {
         latitude=41.9742,
         longitude=-87.9073,
         kalshi_hourly_series="KXTEMPCHIHS",
+        kalshi_daily_high_series="KXHIGHCHI",
     ),
     "KMIA": WeatherStation(
         station_id="KMIA",
@@ -88,6 +92,7 @@ DEFAULT_STATIONS: dict[str, WeatherStation] = {
         latitude=25.7959,
         longitude=-80.2870,
         kalshi_hourly_series="KXTEMPMIAH",
+        kalshi_daily_high_series="KXHIGHMIA",
     ),
     "KAUS": WeatherStation(
         station_id="KAUS",
@@ -95,6 +100,7 @@ DEFAULT_STATIONS: dict[str, WeatherStation] = {
         latitude=30.1975,
         longitude=-97.6664,
         kalshi_hourly_series="KXTEMPAUSH",
+        kalshi_daily_high_series="KXHIGHAUS",
     ),
     "KDCA": WeatherStation(
         station_id="KDCA",
@@ -102,6 +108,7 @@ DEFAULT_STATIONS: dict[str, WeatherStation] = {
         latitude=38.8512,
         longitude=-77.0402,
         kalshi_hourly_series="KXTEMPDCH",
+        kalshi_daily_high_series="KXHIGHDC",
     ),
     "KBOS": WeatherStation(
         station_id="KBOS",
@@ -109,11 +116,13 @@ DEFAULT_STATIONS: dict[str, WeatherStation] = {
         latitude=42.3656,
         longitude=-71.0096,
         kalshi_hourly_series="KXTEMPBOSH",
+        kalshi_daily_high_series="KXHIGHBOS",
     ),
 }
 
 SERIES_TO_STATION: dict[str, WeatherStation] = {
-    st.kalshi_hourly_series: st for st in DEFAULT_STATIONS.values()
+    **{st.kalshi_hourly_series: st for st in DEFAULT_STATIONS.values()},
+    **{st.kalshi_daily_high_series: st for st in DEFAULT_STATIONS.values() if st.kalshi_daily_high_series},
 }
 
 

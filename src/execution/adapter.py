@@ -462,8 +462,12 @@ class KalshiAdapter(ExchangeAdapter):
             sequence=seq_val,
         )
 
-    async def fetch_open_events_for_series(self, series_ticker: str) -> list[str]:
-        """Discover currently open threshold-ladder event tickers for a Kalshi series."""
+    async def fetch_open_events_for_series(
+        self,
+        series_ticker: str,
+        include_brackets: bool = False,
+    ) -> list[str]:
+        """Discover currently open threshold-ladder (or bracket) event tickers for a series."""
         client = self._get_client()
         resp = await client.get(
             "/markets",
@@ -472,9 +476,10 @@ class KalshiAdapter(ExchangeAdapter):
         resp.raise_for_status()
         markets = resp.json().get("markets", []) or []
 
+        allowed_types = {"greater", "between", "less"} if include_brackets else {"greater"}
         earliest_close_by_event: dict[str, datetime] = {}
         for m in markets:
-            if m.get("strike_type") != "greater" or m.get("floor_strike") is None:
+            if str(m.get("strike_type", "")).lower() not in allowed_types:
                 continue
             ev = str(m.get("event_ticker", ""))
             if not ev:
