@@ -160,19 +160,34 @@ class AviationWeatherMETARClient:
     async def fetch_latest(self, station_id: str, hours: int = 6) -> LiveSensorReading:
         """Fetch latest METAR reading plus recent chronological temperatures for lag features."""
         params = {"ids": station_id.upper(), "hours": str(hours), "format": "json"}
-        if self._external_client is not None:
-            resp = await self._external_client.get(self.base_url, params=params)
-        else:
-            async with httpx.AsyncClient(
-                timeout=self.timeout, headers=DEFAULT_HTTP_HEADERS
-            ) as client:
-                resp = await client.get(self.base_url, params=params)
-        resp.raise_for_status()
-        records = resp.json()
-        if not isinstance(records, list) or not records:
-            raise ValueError(f"No METAR records returned by AviationWeather for {station_id}")
-
-        return self.parse_awc_records(records, station_id=station_id.upper())
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                if self._external_client is not None:
+                    resp = await self._external_client.get(self.base_url, params=params)
+                else:
+                    async with httpx.AsyncClient(
+                        timeout=self.timeout, headers=DEFAULT_HTTP_HEADERS
+                    ) as client:
+                        resp = await client.get(self.base_url, params=params)
+                resp.raise_for_status()
+                records = resp.json()
+                if not isinstance(records, list) or not records:
+                    raise ValueError(
+                        f"No METAR records returned by AviationWeather for {station_id}"
+                    )
+                return self.parse_awc_records(records, station_id=station_id.upper())
+            except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+                if (
+                    isinstance(exc, httpx.HTTPStatusError)
+                    and exc.response.status_code < 500
+                ):
+                    raise
+                last_exc = exc
+                if attempt < 2:
+                    await asyncio.sleep(0.5 * (attempt + 1))
+        assert last_exc is not None
+        raise last_exc
 
     @classmethod
     def parse_awc_records(
@@ -577,8 +592,19 @@ class PublicNOAAWeatherFeed(DataFeed):
         station = resolve_station(station_id)
         now = current_time or datetime.now(UTC)
 
+        async def _fetch_live_metar_with_fallback() -> LiveSensorReading:
+            try:
+                return await self.metar_client.fetch_latest(station.station_id, hours=6)
+            except Exception as exc:
+                logger.warning(
+                    "AviationWeather METAR fetch failed for %s (%s); falling back to IEM ASOS",
+                    station.station_id,
+                    exc,
+                )
+                return await IEMFiveMinuteASOSClient().fetch_latest(station.station_id)
+
         live_reading, (hrrr_baseline, om_nbm_temp), iem_entry = await asyncio.gather(
-            self.metar_client.fetch_latest(station.station_id, hours=6),
+            _fetch_live_metar_with_fallback(),
             self.open_meteo_client.fetch_hrrr_and_nbm(
                 station=station,
                 current_time=now,
