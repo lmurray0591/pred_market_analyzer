@@ -259,20 +259,15 @@ async def evaluate_shadow_log_file(
 
     client = asos_client or IEMHistoricalASOSClient()
     obs_by_station: dict[str, dict[datetime, LiveSensorReading]] = {}
-    if date_ranges:
-        stations = list(date_ranges.keys())
-        results = await asyncio.gather(
-            *(
-                client.fetch_observations(
-                    st_id,
-                    start_date=(date_ranges[st_id][0] - timedelta(days=1)).date(),
-                    end_date=(date_ranges[st_id][1] + timedelta(days=1)).date(),
-                )
-                for st_id in stations
-            )
+    stations = list(date_ranges.keys())
+    for idx, st_id in enumerate(stations):
+        if idx > 0:
+            await asyncio.sleep(0.5)
+        obs_by_station[st_id] = await client.fetch_observations(
+            st_id,
+            start_date=(date_ranges[st_id][0] - timedelta(days=1)).date(),
+            end_date=(date_ranges[st_id][1] + timedelta(days=1)).date(),
         )
-        for st_id, obs_map in zip(stations, results, strict=True):
-            obs_by_station[st_id] = obs_map
 
     return evaluate_shadow_records(
         records=records,

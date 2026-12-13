@@ -128,15 +128,29 @@ class IEMHistoricalASOSClient:
             "direct": "no",
             "report_type": "3",
         }
-        if self._external_client is not None:
-            resp = await self._external_client.get(self.base_url, params=params)
-        else:
-            async with httpx.AsyncClient(
-                timeout=self.timeout, headers=DEFAULT_HTTP_HEADERS
-            ) as client:
-                resp = await client.get(self.base_url, params=params)
-        resp.raise_for_status()
-        return self.parse_asos_csv(resp.text, station_id=station_id.upper())
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                if self._external_client is not None:
+                    resp = await self._external_client.get(self.base_url, params=params)
+                else:
+                    async with httpx.AsyncClient(
+                        timeout=self.timeout, headers=DEFAULT_HTTP_HEADERS
+                    ) as client:
+                        resp = await client.get(self.base_url, params=params)
+                resp.raise_for_status()
+                return self.parse_asos_csv(resp.text, station_id=station_id.upper())
+            except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+                if (
+                    isinstance(exc, httpx.HTTPStatusError)
+                    and exc.response.status_code not in (429, 500, 502, 503, 504)
+                ):
+                    raise
+                last_exc = exc
+                if attempt < 2:
+                    await asyncio.sleep(1.0 * (attempt + 1))
+        assert last_exc is not None
+        raise last_exc
 
     @classmethod
     def parse_asos_csv(
