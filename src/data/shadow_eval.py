@@ -11,13 +11,14 @@ from __future__ import annotations
 import asyncio
 import json
 from collections import defaultdict
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
+from src.data.daily_feeds import IEMNWSCLIClient
 from src.data.features import LiveSensorReading
 from src.data.historical import IEMHistoricalASOSClient, _floor_hour_utc
 from src.execution.edge import FeeModel, KalshiFeeModel
@@ -78,10 +79,12 @@ def evaluate_shadow_records(
     fee_model: FeeModel | None = None,
     contracts_per_signal: int = 1,
     now: datetime | None = None,
+    cli_highs_by_station_date: dict[str, dict[date, float]] | None = None,
 ) -> ShadowEvalReport:
-    """Score shadow-audit records against settled hourly METAR observations."""
+    """Score shadow-audit records against settled hourly METAR or daily NWS CLI outcomes."""
     fees = fee_model or KalshiFeeModel()
     ref_now = now or datetime.now(UTC)
+    cli_map = cli_highs_by_station_date or {}
 
     settled_events = 0
     pending_events = 0
@@ -109,24 +112,38 @@ def evaluate_shadow_records(
 
     for rec in records:
         station_id = str(rec.get("station_id", "")).upper()
-        target_raw = rec.get("target_time")
-        if not station_id or not isinstance(target_raw, str):
-            continue
-        target_dt = datetime.fromisoformat(target_raw.replace("Z", "+00:00"))
-        target_hour = _floor_hour_utc(target_dt)
+        extra = rec.get("extra") or {}
+        is_daily = isinstance(extra, dict) and extra.get("market_type") == "daily_high"
 
-        if target_hour > ref_now:
-            pending_events += 1
-            continue
+        realized_val: float | None = None
+        if is_daily:
+            td_raw = extra.get("target_date")
+            if not station_id or not isinstance(td_raw, str):
+                continue
+            td = date.fromisoformat(td_raw[:10])
+            realized_val = cli_map.get(station_id, {}).get(td)
+            if realized_val is None:
+                pending_events += 1
+                continue
+        else:
+            target_raw = rec.get("target_time")
+            if not station_id or not isinstance(target_raw, str):
+                continue
+            target_dt = datetime.fromisoformat(target_raw.replace("Z", "+00:00"))
+            target_hour = _floor_hour_utc(target_dt)
 
-        obs_map = obs_by_station_hour.get(station_id, {})
-        settled_obs = obs_map.get(target_hour)
-        if settled_obs is None:
-            pending_events += 1
-            continue
+            if target_hour > ref_now:
+                pending_events += 1
+                continue
+
+            obs_map = obs_by_station_hour.get(station_id, {})
+            settled_obs = obs_map.get(target_hour)
+            if settled_obs is None:
+                pending_events += 1
+                continue
+            realized_val = float(settled_obs.actual_value)
 
         settled_events += 1
-        realized_val = float(settled_obs.actual_value)
         st = station_stats[station_id]
         st["events"] += 1
 
@@ -229,8 +246,9 @@ async def evaluate_shadow_log_file(
     log_path: str | Path,
     contracts_per_signal: int = 1,
     asos_client: IEMHistoricalASOSClient | None = None,
+    cli_client: IEMNWSCLIClient | None = None,
 ) -> ShadowEvalReport:
-    """Load `log_path`, fetch settled IEM ASOS METARs for all logged stations, and score."""
+    """Load `log_path`, fetch settled IEM ASOS / NWS CLI outcomes, and score."""
     records = load_shadow_records(log_path)
     if not records:
         return ShadowEvalReport(
@@ -242,9 +260,17 @@ async def evaluate_shadow_log_file(
         )
 
     date_ranges: dict[str, tuple[datetime, datetime]] = {}
+    cli_years: set[tuple[str, int]] = set()
     now = datetime.now(UTC)
     for rec in records:
         st_id = str(rec.get("station_id", "")).upper()
+        extra = rec.get("extra") or {}
+        if isinstance(extra, dict) and extra.get("market_type") == "daily_high":
+            td_raw = extra.get("target_date")
+            if st_id and isinstance(td_raw, str):
+                cli_years.add((st_id, date.fromisoformat(td_raw[:10]).year))
+            continue
+
         t_raw = rec.get("target_time")
         if not st_id or not isinstance(t_raw, str):
             continue
@@ -269,9 +295,21 @@ async def evaluate_shadow_log_file(
             end_date=(date_ranges[st_id][1] + timedelta(days=1)).date(),
         )
 
+    cli_highs_by_station_date: dict[str, dict[date, float]] = defaultdict(dict)
+    if cli_years:
+        nws_cli = cli_client or IEMNWSCLIClient()
+        for idx, (st_id, yr) in enumerate(sorted(cli_years)):
+            if idx > 0:
+                await asyncio.sleep(0.3)
+            cli_recs = await nws_cli.fetch_year(st_id, yr)
+            for cr in cli_recs:
+                if cr.high_f is not None:
+                    cli_highs_by_station_date[st_id][cr.trade_date] = cr.high_f
+
     return evaluate_shadow_records(
         records=records,
         obs_by_station_hour=obs_by_station,
         contracts_per_signal=contracts_per_signal,
         now=now,
+        cli_highs_by_station_date=cli_highs_by_station_date,
     )

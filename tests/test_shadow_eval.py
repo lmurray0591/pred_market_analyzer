@@ -120,3 +120,59 @@ async def test_evaluate_shadow_log_file_computes_pnl_brier_and_disagreement_corr
     assert report.bss_vs_market is not None and report.bss_vs_market > 0.8
     assert report.disagreement_corr_pearson is not None and report.disagreement_corr_pearson > 0.9
     assert "KLAX" in report.per_station
+
+
+@pytest.mark.asyncio
+async def test_evaluate_shadow_daily_high_uses_nws_cli_settlements(tmp_path: Path) -> None:
+    from src.data.daily_feeds import IEMNWSCLIClient
+
+    daily_rec = {
+        "event_id": "KXHIGHLAX-26DEC13",
+        "station_id": "KLAX",
+        "target_time": "2026-12-14T07:59:00+00:00",
+        "extra": {"market_type": "daily_high", "target_date": "2026-12-13"},
+        "rungs": [
+            {
+                "market_id": "KXHIGHLAX-26DEC13-B68.5",
+                "threshold": 68.0,
+                "upper_threshold": 69.0,
+                "contract_type": "between",
+                "midpoint": 0.25,
+                "model_prob": 0.60,
+                "signal_side": "buy_yes",
+                "signal_price": 0.27,
+            },
+            {
+                "market_id": "KXHIGHLAX-26DEC13-T70",
+                "threshold": 70.0,
+                "upper_threshold": None,
+                "contract_type": "at_or_above",
+                "midpoint": 0.30,
+                "model_prob": 0.05,
+                "signal_side": "sell_yes",
+                "signal_price": 0.28,
+            },
+        ],
+    }
+    log_file = tmp_path / "shadow_daily.jsonl"
+    log_file.write_text(json.dumps(daily_rec) + "\n", encoding="utf-8")
+
+    def cli_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"results": [{"valid": "2026-12-13", "high": 68, "low": 49}]},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(cli_handler)) as client:
+        report = await evaluate_shadow_log_file(
+            log_path=log_file,
+            contracts_per_signal=10,
+            cli_client=IEMNWSCLIClient(client=client),
+        )
+
+    assert report.settled_events == 1
+    assert report.signals_evaluated == 2
+    assert report.win_rate == pytest.approx(1.0)
+    assert report.net_pnl_usd > 0.0
+    assert report.model_brier_score is not None and report.market_mid_brier_score is not None
+    assert report.model_brier_score < report.market_mid_brier_score

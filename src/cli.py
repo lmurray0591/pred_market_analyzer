@@ -729,6 +729,7 @@ async def run_daily_dry_run(
     polls: int,
     poll_interval: float,
     config: SniperConfig,
+    shadow_log_path: str | Path | None = "logs/shadow_daily.jsonl",
 ) -> None:
     """Run OpeningQuoteSniper in DRY-RUN on live Kalshi daily high bracket/threshold markets."""
     if not config.is_dry_run:
@@ -819,6 +820,8 @@ async def run_daily_dry_run(
             *(adapter.fetch_orderbook(r.market_id, r.event_id, r.threshold) for r in rungs)
         )
         edge_calc = EdgeCalculator(fee_model=adapter.fee_model, risk_limits=config.risk_limits)
+        daily_books: list[OrderbookSnapshot] = []
+        daily_signals = []
 
         print(
             "\nContract       | Ticker                         |  Bid (Sz)  |  Ask (Sz)  | "
@@ -832,6 +835,7 @@ async def run_daily_dry_run(
                     "upper_threshold": rung.upper_threshold,
                 }
             )
+            daily_books.append(snap_c)
             p_mod = blended_dist.prob_for_contract(
                 contract_type=rung.contract_type,
                 threshold=rung.threshold,
@@ -855,6 +859,8 @@ async def run_daily_dry_run(
                 else "    -     "
             )
             sig = edge_calc.evaluate_rung(snap_c, p_mod) if p_mod is not None else None
+            if sig is not None:
+                daily_signals.append(sig)
             sig_str = (
                 f"{sig.side.value.upper()} +{sig.net_edge:.1%} @ {sig.executable_price:.2f}"
                 if sig is not None
@@ -863,6 +869,37 @@ async def run_daily_dry_run(
             print(
                 f"{lbl:<14s} | {rung.market_id:<30s} | {bid_str} | {ask_str} | "
                 f"{_format_prob(p_mod)} | {sig_str}"
+            )
+
+        if shadow_log_path:
+            from src.data.features import BaselineForecast, FeatureSnapshot
+
+            shadow_snap = FeatureSnapshot(
+                event_id=event_id,
+                station_id=station.station_id,
+                target_time=close_time,
+                latitude=station.latitude,
+                longitude=station.longitude,
+                baseline=BaselineForecast(
+                    source="daily_multimodel_cli",
+                    issued_at=datetime.now(UTC),
+                    current_value_forecast=daily_snap.baseline_daily_forecast,
+                    target_value_forecast=adj_mean,
+                    forecast_std=daily_snap.nbm_daily_std,
+                ),
+                live=metar,
+            )
+            ShadowAuditLogger(shadow_log_path).log_event_snapshot(
+                snapshot=shadow_snap,
+                distribution=blended_dist,
+                orderbooks=daily_books,
+                signals=daily_signals,
+                mode_label="DAILY HIGH (HRRR+NBM+ECMWF+GFS + CLI Bias + T_max Truncation)",
+                extra={
+                    "market_type": "daily_high",
+                    "target_date": target_date.isoformat(),
+                    "obs_max_so_far": obs_max_so_far,
+                },
             )
     finally:
         await adapter.disconnect()
@@ -924,6 +961,11 @@ def main() -> None:
             )
         )
     elif args.command == "daily-dry-run":
+        daily_log = (
+            args.shadow_log
+            if args.shadow_log != "logs/shadow_audit.jsonl"
+            else "logs/shadow_daily.jsonl"
+        )
         asyncio.run(
             run_daily_dry_run(
                 series_or_station=args.series,
@@ -931,6 +973,7 @@ def main() -> None:
                 polls=args.polls,
                 poll_interval=args.poll_interval,
                 config=config,
+                shadow_log_path=daily_log or None,
             )
         )
     else:
