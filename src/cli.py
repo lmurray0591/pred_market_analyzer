@@ -32,7 +32,7 @@ from src.models.daily import (
     DailyTargetType,
     apply_intraday_extreme_truncation,
 )
-from src.execution.adapter import KalshiAdapter, PaperExchangeAdapter
+from src.execution.adapter import KalshiAdapter, KalshiCredentials, PaperExchangeAdapter
 from src.execution.edge import EdgeCalculator, KalshiFeeModel
 from src.execution.sniper import OpeningQuoteSniper
 from src.models.base import DEFAULT_DELTAS
@@ -73,6 +73,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "backtest",
             "snipe-demo",
             "live-dry-run",
+            "live-snipe",
             "daily-dry-run",
             "train-station",
             "evaluate-shadow",
@@ -93,7 +94,8 @@ def _build_parser() -> argparse.ArgumentParser:
         dest="dry_run",
         action="store_false",
         help=(
-            "Attempt LIVE trading mode (requires explicit credentials and "
+            "Enable LIVE trading mode for live-snipe (requires KALSHI_API_KEY_ID, "
+            "KALSHI_PRIVATE_KEY_PATH/PEM, and "
             f"--confirm-live-trading='{LIVE_TRADING_CONFIRMATION_PHRASE}')."
         ),
     )
@@ -113,6 +115,18 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=100,
         help="Maximum contracts per trade/rung (default: 100).",
+    )
+    parser.add_argument(
+        "--max-notional-per-event",
+        type=float,
+        default=250.0,
+        help="Maximum gross notional exposure per event in USD (default: 250.0).",
+    )
+    parser.add_argument(
+        "--max-worst-case-loss",
+        type=float,
+        default=None,
+        help="Optional correlated PMF worst-case loss cap per event in USD (e.g. 50.0).",
     )
     parser.add_argument(
         "--daily-max-loss",
@@ -454,7 +468,7 @@ async def run_train_station(
         print(f"Regimes     : {bundle.ensemble.regime_weights}")
 
 
-async def run_live_dry_run(
+async def _run_kalshi_hourly_session(
     series_or_station: str,
     explicit_event_id: str,
     polls: int,
@@ -463,18 +477,31 @@ async def run_live_dry_run(
     config: SniperConfig,
     model_dir: str | Path = "models",
     shadow_log_path: str | Path | None = "logs/shadow_audit.jsonl",
+    credentials: KalshiCredentials | None = None,
+    allow_live: bool = False,
 ) -> None:
-    """Run OpeningQuoteSniper in DRY-RUN against live public NOAA + Kalshi orderbook feeds.
-
-    Strictly uses real live weather data: loads a trained per-station bundle from `model_dir`
-    when available, otherwise falls back cleanly to pure live NOAA (HRRR disagreement + NBM).
-    """
-    if not config.is_dry_run:
+    """Run OpeningQuoteSniper on live NOAA + Kalshi hourly ladders (DRY-RUN or LIVE)."""
+    is_live = not config.is_dry_run
+    if is_live and not allow_live:
         raise PermissionError("live-dry-run command is restricted to DRY-RUN paper trading mode")
 
+    creds = credentials or (KalshiCredentials.from_env() if is_live else KalshiCredentials())
+    config.validate_live_authorization(has_credentials=creds.is_configured)
+
     station = resolve_station(series_or_station)
+    if is_live:
+        try:
+            load_station_bundle(station.station_id, model_dir)
+        except FileNotFoundError as exc:
+            raise RuntimeError(
+                f"Refusing LIVE trading for {station.station_id} without a trained model bundle "
+                f"in '{model_dir}/{station.station_id}'. Run "
+                f"`pred-market-sniper train-station --series {station.station_id}` first."
+            ) from exc
+
     adapter = KalshiAdapter(
-        dry_run=True,
+        credentials=creds,
+        dry_run=not is_live,
         fee_model=KalshiFeeModel(),
         poll_interval_seconds=poll_interval,
         max_polls=max(1, polls),
@@ -482,6 +509,16 @@ async def run_live_dry_run(
 
     await adapter.connect()
     try:
+        if is_live:
+            balance_usd = await adapter.fetch_balance_usd()
+            print(
+                f"=== [LIVE MODE ENABLED] Kalshi Cash Balance: ${balance_usd:,.2f} | "
+                f"Caps: max_lots={config.risk_limits.max_lots_per_trade}, "
+                f"max_notional=${config.risk_limits.max_notional_per_event_usd:.2f}, "
+                f"worst_case_cap={config.risk_limits.max_event_worst_case_loss_usd}, "
+                f"min_edge={config.risk_limits.min_net_edge:.1%} ==="
+            )
+
         event_id = explicit_event_id.strip().upper()
         if not event_id:
             open_events = await adapter.fetch_open_events_for_series(station.kalshi_hourly_series)
@@ -667,17 +704,72 @@ async def run_live_dry_run(
     finally:
         await adapter.disconnect()
 
+    mode_tag = "LIVE" if is_live else "DRY-RUN"
+    fill_tag = "LIVE" if is_live else "PAPER"
+    fill_label = "Live orders" if is_live else "Simulated fills"
     print(
-        f"\n=== Sniper Session Summary (DRY-RUN) ===\n"
+        f"\n=== Sniper Session Summary ({mode_tag}) ===\n"
         f"Quotes processed: {summary.updates_processed} | "
-        f"Simulated fills: {len(summary.fills)} | "
+        f"{fill_label}: {len(summary.fills)} | "
         f"Cross-rung arbs detected: {len(summary.final_cdf.arbitrage_violations)}"
     )
     for fill in summary.fills:
         print(
-            f"  [PAPER] {fill.market_id} | {fill.side.value:8s} | qty={fill.filled_quantity:3d} "
+            f"  [{fill_tag}] {fill.market_id} | {fill.side.value:8s} | "
+            f"status={fill.status.value:14s} | qty={fill.filled_quantity:3d} "
             f"@ {fill.average_price:.2f} | fee=${fill.fee_usd:.2f}"
         )
+
+
+async def run_live_dry_run(
+    series_or_station: str,
+    explicit_event_id: str,
+    polls: int,
+    poll_interval: float,
+    benchmark_only: bool,
+    config: SniperConfig,
+    model_dir: str | Path = "models",
+    shadow_log_path: str | Path | None = "logs/shadow_audit.jsonl",
+) -> None:
+    """Run OpeningQuoteSniper strictly in DRY-RUN against live NOAA + Kalshi orderbook feeds."""
+    await _run_kalshi_hourly_session(
+        series_or_station=series_or_station,
+        explicit_event_id=explicit_event_id,
+        polls=polls,
+        poll_interval=poll_interval,
+        benchmark_only=benchmark_only,
+        config=config,
+        model_dir=model_dir,
+        shadow_log_path=shadow_log_path,
+        credentials=None,
+        allow_live=False,
+    )
+
+
+async def run_live_snipe(
+    series_or_station: str,
+    explicit_event_id: str,
+    polls: int,
+    poll_interval: float,
+    benchmark_only: bool,
+    config: SniperConfig,
+    model_dir: str | Path = "models",
+    shadow_log_path: str | Path | None = "logs/shadow_audit.jsonl",
+    credentials: KalshiCredentials | None = None,
+) -> None:
+    """Run OpeningQuoteSniper on live Kalshi hourly ladders (supports --live with RSA-PSS auth)."""
+    await _run_kalshi_hourly_session(
+        series_or_station=series_or_station,
+        explicit_event_id=explicit_event_id,
+        polls=polls,
+        poll_interval=poll_interval,
+        benchmark_only=benchmark_only,
+        config=config,
+        model_dir=model_dir,
+        shadow_log_path=shadow_log_path,
+        credentials=credentials,
+        allow_live=True,
+    )
 
 
 async def run_evaluate_shadow(
@@ -914,19 +1006,23 @@ def main() -> None:
 
     mode = TradingMode.DRY_RUN if args.dry_run else TradingMode.LIVE
     snipe_window = (
-        args.snipe_window if args.command in ("live-dry-run", "daily-dry-run") else 900.0
+        args.snipe_window
+        if args.command in ("live-dry-run", "live-snipe", "daily-dry-run")
+        else 900.0
     )
     limits = RiskLimits(
         max_lots_per_trade=args.max_lots,
         max_lots_per_rung=args.max_lots,
         max_lots_per_event=max(args.max_lots * 5, 500),
+        max_notional_per_event_usd=args.max_notional_per_event,
+        max_event_worst_case_loss_usd=args.max_worst_case_loss,
         daily_max_loss_usd=args.daily_max_loss,
         min_net_edge=args.min_net_edge,
         snipe_window_seconds=snipe_window,
     )
     config = SniperConfig(
         exchange=ExchangeName.KALSHI
-        if args.command in ("live-dry-run", "daily-dry-run")
+        if args.command in ("live-dry-run", "live-snipe", "daily-dry-run")
         else (ExchangeName.PAPER if mode == TradingMode.DRY_RUN else ExchangeName.KALSHI),
         mode=mode,
         confirm_live_trading=(args.confirm_live_trading == LIVE_TRADING_CONFIRMATION_PHRASE),
@@ -934,8 +1030,14 @@ def main() -> None:
         risk_limits=limits,
     )
 
+    credentials: KalshiCredentials | None = None
     if mode == TradingMode.LIVE:
-        config.validate_live_authorization(has_credentials=False)
+        if args.command != "live-snipe":
+            raise PermissionError(
+                f"Command '{args.command}' does not support --live. Use 'live-snipe --live'."
+            )
+        credentials = KalshiCredentials.from_env()
+        config.validate_live_authorization(has_credentials=credentials.is_configured)
 
     if args.command == "backtest":
         run_synthetic_backtest(n_events=args.events, risk_limits=limits)
@@ -974,6 +1076,20 @@ def main() -> None:
                 poll_interval=args.poll_interval,
                 config=config,
                 shadow_log_path=daily_log or None,
+            )
+        )
+    elif args.command == "live-snipe":
+        asyncio.run(
+            run_live_snipe(
+                series_or_station=args.series,
+                explicit_event_id=args.event_id,
+                polls=args.polls,
+                poll_interval=args.poll_interval,
+                benchmark_only=args.benchmark_only,
+                config=config,
+                model_dir=args.model_dir,
+                shadow_log_path=args.shadow_log or None,
+                credentials=credentials,
             )
         )
     else:

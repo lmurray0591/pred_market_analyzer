@@ -52,9 +52,9 @@ A prioritized backlog of statistical, modeling, data-engineering, and execution 
   - *Target files:* `src/execution/risk.py`
 - [x] **Live background 5-min ASOS/SPECI watcher integrated into `OpeningQuoteSniper.run_event`**:
   - *Done:* Added `observation_watcher` / `forecast_refresher` background task in `OpeningQuoteSniper.run_event` plus parallel multi-rung IOC submission (`on_orderbook_batch`), `RiskManager` in-flight reservations, and warm HTTP/TLS keep-alive pooling.
-- [ ] **Authenticated Kalshi WebSocket L2 streaming (`wss://.../ws/v2`) & RSA-PSS signed REST order execution**:
-  - *Why:* `KalshiAdapter.apply_kalshi_ws_message` already parses `orderbook_snapshot` and incremental `orderbook_delta` frames, and `OpeningQuoteSniper` submits parallel IOCs over warm HTTP/TLS sockets. What remains for full sub-second live sniping is adding `cryptography` RSA-PSS request/WS handshake signing using your Kalshi API key + private PEM to stream live authenticated `orderbook_delta` feeds and execute `POST /portfolio/orders` / `DELETE /portfolio/orders`.
-  - *Target files:* `src/execution/adapter.py`, `pyproject.toml`
+- [ ] **Authenticated Kalshi WebSocket L2 streaming (`wss://.../ws/v2`)**:
+  - *Why:* RSA-PSS signed live REST order placement/cancellation (`POST/DELETE /portfolio/orders`, `GET /portfolio/balance`), `KalshiAdapter.apply_kalshi_ws_message`, parallel IOC submission, and warm HTTP/TLS pooling are complete. Remaining upgrade: connect `KalshiAdapter.stream_orderbook_batches` to Kalshi's authenticated WebSocket `orderbook_delta` channel so quotes arrive in milliseconds instead of REST poll intervals.
+  - *Target files:* `src/execution/adapter.py`
 - [ ] **US-East (`us-east-1`) VPS deployment (systemd / Docker)**:
   - *Why:* Running from a local laptop over Wi-Fi adds ~60–150ms of round-trip network latency to Kalshi's matching engine compared to ~2–10ms from a US-East cloud VPS, increasing adverse selection on stale opening quotes. Package a minimal Docker/systemd runner with automated hourly/daily scheduling and log rotation.
   - *Target files:* `Dockerfile`, `deploy/`

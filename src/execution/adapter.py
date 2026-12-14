@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
+import os
+import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from src.execution.edge import FeeModel, KalshiFeeModel, PolymarketFeeModel
@@ -300,6 +306,42 @@ class KalshiCredentials(BaseModel):
     def is_configured(self) -> bool:
         return bool(self.api_key_id.strip() and self.private_key_pem.get_secret_value().strip())
 
+    @classmethod
+    def from_env(cls) -> KalshiCredentials:
+        """Load Kalshi API credentials from environment variables.
+
+        Reads:
+        - `KALSHI_API_KEY_ID`: Kalshi API key UUID
+        - `KALSHI_PRIVATE_KEY_PATH`: path to RSA private key `.pem` file (preferred)
+          OR `KALSHI_PRIVATE_KEY_PEM`: raw PEM string (with optional `\\n` escapes)
+        - `KALSHI_BASE_URL` / `KALSHI_WS_URL`: optional endpoint overrides (e.g. demo API)
+        """
+        api_key_id = os.environ.get("KALSHI_API_KEY_ID", "").strip()
+        pem_text = os.environ.get("KALSHI_PRIVATE_KEY_PEM", "").strip()
+        key_path = os.environ.get("KALSHI_PRIVATE_KEY_PATH", "").strip()
+        if not pem_text and key_path:
+            pem_file = Path(key_path).expanduser()
+            if not pem_file.exists():
+                raise FileNotFoundError(f"KALSHI_PRIVATE_KEY_PATH not found: {pem_file}")
+            pem_text = pem_file.read_text(encoding="utf-8").strip()
+        elif "\\n" in pem_text:
+            pem_text = pem_text.replace("\\n", "\n")
+
+        base_url = (
+            os.environ.get("KALSHI_BASE_URL", "").strip()
+            or "https://api.elections.kalshi.com/trade-api/v2"
+        )
+        ws_url = (
+            os.environ.get("KALSHI_WS_URL", "").strip()
+            or "wss://api.elections.kalshi.com/trade-api/ws/v2"
+        )
+        return cls(
+            api_key_id=api_key_id,
+            private_key_pem=SecretStr(pem_text),
+            base_url=base_url,
+            ws_url=ws_url,
+        )
+
 
 def _parse_kalshi_iso_utc(raw: str | None) -> datetime | None:
     if not raw:
@@ -347,10 +389,72 @@ class KalshiAdapter(ExchangeAdapter):
         self.http_timeout = float(http_timeout)
         self._connected = False
         self._seq_counter = 0
+        self._rsa_private_key: rsa.RSAPrivateKey | None = None
 
     @property
     def has_credentials(self) -> bool:
         return self.credentials.is_configured
+
+    def _load_private_key(self) -> rsa.RSAPrivateKey:
+        """Lazily parse and cache the RSA private key for sub-millisecond hot-path signing."""
+        if self._rsa_private_key is not None:
+            return self._rsa_private_key
+        if not self.has_credentials:
+            raise PermissionError("Kalshi API credentials are not configured")
+        pem_bytes = self.credentials.private_key_pem.get_secret_value().encode("utf-8")
+        key = serialization.load_pem_private_key(pem_bytes, password=None)
+        if not isinstance(key, rsa.RSAPrivateKey):
+            raise TypeError("Kalshi private key must be an RSA private key (PKCS#1 or PKCS#8)")
+        self._rsa_private_key = key
+        return key
+
+    def build_auth_headers(
+        self,
+        method: str,
+        path: str,
+        timestamp_ms: int | None = None,
+    ) -> dict[str, str]:
+        """Build Kalshi API v2 RSA-PSS authentication headers for `method` and `path`.
+
+        Per Kalshi API v2 specification:
+        - Signs `f"{timestamp_ms}{METHOD}{full_path_without_query}"`
+        - Uses RSA-PSS with MGF1(SHA256), SHA256, and salt_length=PSS.DIGEST_LENGTH.
+        """
+        private_key = self._load_private_key()
+        ts_str = str(int(time.time() * 1000) if timestamp_ms is None else int(timestamp_ms))
+        base_path = urlsplit(self.credentials.base_url).path.rstrip("/")
+        clean_path = path.split("?", 1)[0]
+        if not clean_path.startswith("/"):
+            clean_path = f"/{clean_path}"
+        full_path = (
+            clean_path if clean_path.startswith(base_path) else f"{base_path}{clean_path}"
+        )
+        message = f"{ts_str}{method.upper()}{full_path}".encode()
+        signature = private_key.sign(
+            message,
+            padding.PSS(
+                mgf=padding.MGF1(hashes.SHA256()),
+                salt_length=padding.PSS.DIGEST_LENGTH,
+            ),
+            hashes.SHA256(),
+        )
+        return {
+            "KALSHI-ACCESS-KEY": self.credentials.api_key_id.strip(),
+            "KALSHI-ACCESS-TIMESTAMP": ts_str,
+            "KALSHI-ACCESS-SIGNATURE": base64.b64encode(signature).decode("ascii"),
+        }
+
+    async def fetch_balance_usd(self) -> float:
+        """Fetch available Kalshi account cash balance in USD via signed `GET /portfolio/balance`."""
+        client = self._get_client()
+        path = "/portfolio/balance"
+        headers = self.build_auth_headers("GET", path)
+        resp = await client.get(path, headers=headers)
+        resp.raise_for_status()
+        data = resp.json()
+        if "balance_dollars" in data and data["balance_dollars"] is not None:
+            return float(data["balance_dollars"])
+        return float(data.get("balance", 0)) / 100.0
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._external_http_client is not None:
@@ -378,7 +482,9 @@ class KalshiAdapter(ExchangeAdapter):
         )
 
     async def warm_connection(self) -> None:
-        """Pre-establish TCP+TLS keep-alive socket with Kalshi before `:00` open."""
+        """Pre-establish TCP+TLS keep-alive socket and cache RSA signing key before `:00` open."""
+        if self.has_credentials:
+            self._load_private_key()
         client = self._get_client()
         try:
             await client.get("/exchange/status")
@@ -681,6 +787,88 @@ class KalshiAdapter(ExchangeAdapter):
             sequence=self._seq_counter,
         )
 
+    @staticmethod
+    def _parse_kalshi_order_response(
+        data: dict[str, Any],
+        order: OrderRequest,
+        fee_model: FeeModel,
+    ) -> OrderFill:
+        """Translate a Kalshi `POST /portfolio/orders` response into a normalized `OrderFill`."""
+        ord_raw = data.get("order")
+        body: dict[str, Any] = ord_raw if isinstance(ord_raw, dict) else data
+        order_id = str(body.get("order_id") or f"kalshi-{uuid.uuid4().hex[:10]}")
+        raw_status = str(body.get("status", "")).lower()
+
+        if "fill_count_fp" in body and body["fill_count_fp"] is not None:
+            filled_qty = int(round(float(body["fill_count_fp"])))
+        elif "fill_count" in body and body["fill_count"] is not None:
+            filled_qty = int(body["fill_count"])
+        else:
+            taker_fills = int(body.get("taker_fill_count", 0) or 0)
+            maker_fills = int(body.get("maker_fill_count", 0) or 0)
+            filled_qty = taker_fills + maker_fills
+
+        # Compute cost in USD (supports both fixed-point dollar fields and integer cents)
+        if "taker_fill_cost_dollars" in body or "maker_fill_cost_dollars" in body:
+            total_cost_usd = float(body.get("taker_fill_cost_dollars") or 0.0) + float(
+                body.get("maker_fill_cost_dollars") or 0.0
+            )
+        else:
+            total_cost_cents = int(body.get("taker_fill_cost", 0) or 0) + int(
+                body.get("maker_fill_cost", 0) or 0
+            )
+            total_cost_usd = total_cost_cents / 100.0
+
+        if "taker_fees_dollars" in body or "maker_fees_dollars" in body:
+            fee_usd = float(body.get("taker_fees_dollars") or 0.0) + float(
+                body.get("maker_fees_dollars") or 0.0
+            )
+        elif "taker_fees" in body or "maker_fees" in body:
+            fee_usd = (
+                int(body.get("taker_fees", 0) or 0) + int(body.get("maker_fees", 0) or 0)
+            ) / 100.0
+        elif filled_qty > 0:
+            fee_usd = fee_model.total_fee_usd(order.limit_price, filled_qty, order.side)
+        else:
+            fee_usd = 0.0
+
+        # Express average_price in YES-price coordinates (for SELL_YES, Kalshi cost is NO cost)
+        if filled_qty > 0 and total_cost_usd > 0.0:
+            unit_cost = total_cost_usd / filled_qty
+            avg_yes_price = (
+                unit_cost if order.side == OrderSide.BUY_YES else max(0.0, min(1.0, 1.0 - unit_cost))
+            )
+        else:
+            avg_yes_price = order.limit_price
+
+        if filled_qty >= order.quantity:
+            status = OrderStatus.FILLED
+        elif filled_qty > 0:
+            status = OrderStatus.PARTIAL
+        elif raw_status in {"canceled", "cancelled"}:
+            status = OrderStatus.CANCELLED
+        elif raw_status == "resting":
+            status = OrderStatus.PENDING
+        else:
+            status = OrderStatus.CANCELLED
+
+        return OrderFill(
+            order_id=order_id,
+            client_order_id=order.client_order_id,
+            event_id=order.event_id,
+            market_id=order.market_id,
+            threshold=order.threshold,
+            contract_type=order.contract_type,
+            upper_threshold=order.upper_threshold,
+            side=order.side,
+            status=status,
+            filled_quantity=filled_qty,
+            average_price=round(avg_yes_price, 4),
+            fee_usd=round(fee_usd, 4),
+            is_dry_run=False,
+            reason=None if filled_qty > 0 else f"Kalshi order status: {raw_status or 'unfilled'}",
+        )
+
     async def submit_order(self, order: OrderRequest) -> OrderFill:
         payload = self.build_kalshi_order_payload(order)
         if self.dry_run:
@@ -692,6 +880,8 @@ class KalshiAdapter(ExchangeAdapter):
                 event_id=order.event_id,
                 market_id=order.market_id,
                 threshold=order.threshold,
+                contract_type=order.contract_type,
+                upper_threshold=order.upper_threshold,
                 side=order.side,
                 status=OrderStatus.DRY_RUN_FILLED,
                 filled_quantity=order.quantity,
@@ -702,22 +892,71 @@ class KalshiAdapter(ExchangeAdapter):
 
         if not self.has_credentials:
             raise PermissionError("Kalshi live order blocked: missing Kalshi API credentials")
-        raise NotImplementedError(
-            "Live Kalshi RSA-signed POST /portfolio/orders transport is stubbed; "
-            "wire your signed httpx client after verifying paper-trading telemetry."
+
+        client = self._get_client()
+        path = "/portfolio/orders"
+        headers = self.build_auth_headers("POST", path)
+        resp = await client.post(path, json=payload, headers=headers)
+        if resp.status_code >= 400:
+            logger.error(
+                "[LIVE][Kalshi] Order rejected (%s) for %s: %s",
+                resp.status_code,
+                order.market_id,
+                resp.text[:500],
+            )
+            resp.raise_for_status()
+        fill = self._parse_kalshi_order_response(resp.json(), order, self.fee_model)
+        logger.info(
+            "[LIVE][Kalshi] Order %s (%s): status=%s filled=%d/%d @ %.2f fee=$%.2f",
+            fill.order_id,
+            fill.market_id,
+            fill.status.value,
+            fill.filled_quantity,
+            order.quantity,
+            fill.average_price,
+            fill.fee_usd,
         )
+        return fill
 
     async def cancel_order(self, order_id: str) -> bool:
         if self.dry_run:
             logger.info("[DRY-RUN][Kalshi] Simulated cancel for %s", order_id)
             return True
-        raise NotImplementedError("Live Kalshi cancel endpoint is stubbed")
+        if not self.has_credentials:
+            raise PermissionError("Kalshi live cancel blocked: missing Kalshi API credentials")
+        client = self._get_client()
+        safe_id = quote(order_id, safe="")
+        path = f"/portfolio/orders/{safe_id}"
+        headers = self.build_auth_headers("DELETE", path)
+        resp = await client.delete(path, headers=headers)
+        if resp.status_code == 404:
+            return False
+        resp.raise_for_status()
+        return True
 
     async def cancel_all(self, event_id: str | None = None) -> int:
         if self.dry_run:
             logger.info("[DRY-RUN][Kalshi] Simulated cancel_all (event=%s)", event_id)
             return 0
-        raise NotImplementedError("Live Kalshi batch cancel endpoint is stubbed")
+        if not self.has_credentials:
+            raise PermissionError("Kalshi live cancel_all blocked: missing Kalshi API credentials")
+        client = self._get_client()
+        path = "/portfolio/orders"
+        params: dict[str, str] = {"status": "resting"}
+        if event_id:
+            params["event_ticker"] = event_id.upper()
+        headers = self.build_auth_headers("GET", path)
+        resp = await client.get(path, params=params, headers=headers)
+        resp.raise_for_status()
+        orders = resp.json().get("orders", []) or []
+        order_ids = [str(o["order_id"]) for o in orders if o.get("order_id")]
+        if not order_ids:
+            return 0
+        results = await asyncio.gather(
+            *(self.cancel_order(oid) for oid in order_ids),
+            return_exceptions=True,
+        )
+        return sum(1 for r in results if r is True)
 
     async def stream_orderbook_batches(
         self, rungs: list[MarketRung]

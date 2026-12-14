@@ -2,6 +2,12 @@
 
 All notable changes to `pred_market_analyzer` are documented in this file.
 
+## [0.2.3] - 2026-12-14
+
+### Live Kalshi RSA-PSS Order Execution
+- **Kalshi API v2 RSA-PSS signing & live REST transport (`src/execution/adapter.py`, `pyproject.toml`)**: Added `cryptography`, `KalshiCredentials.from_env()` (`KALSHI_API_KEY_ID`, `KALSHI_PRIVATE_KEY_PATH` / `KALSHI_PRIVATE_KEY_PEM`, optional `KALSHI_BASE_URL` for demo/prod), `KalshiAdapter.build_auth_headers`, `fetch_balance_usd()`, and live RSA-PSS signed `POST /portfolio/orders`, `DELETE /portfolio/orders/{id}`, and `cancel_all`.
+- **`live-snipe` CLI command (`src/cli.py`)**: Added `pred-market-sniper live-snipe` with `--live`, `--confirm-live-trading`, `--max-notional-per-event`, and `--max-worst-case-loss` caps. Refuses to trade live without credentials, confirmation phrase, and a trained per-station model bundle in `models/<STATION>/`.
+
 ## [0.2.2] - 2026-12-14
 
 ### Low-Latency Execution & Concurrency
