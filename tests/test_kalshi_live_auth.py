@@ -101,32 +101,36 @@ async def test_kalshi_live_submit_order_cancel_and_balance() -> None:
         if request.url.path.endswith("/portfolio/balance") and request.method == "GET":
             return httpx.Response(200, json={"balance": 25450})
 
-        if request.url.path.endswith("/portfolio/orders") and request.method == "POST":
+        if request.url.path.endswith("/portfolio/events/orders") and request.method == "POST":
             body = json.loads(request.content.decode("utf-8"))
-            if body["side"] == "yes":
+            assert body["self_trade_prevention_type"] == "taker_at_cross"
+            if body["side"] == "bid":
+                assert body["count"] == "10.00"
+                assert body["price"] == "0.4200"
                 return httpx.Response(
                     201,
                     json={
-                        "order": {
-                            "order_id": "ord-yes-1",
-                            "status": "executed",
-                            "fill_count": 10,
-                            "taker_fill_cost": 420,
-                            "taker_fees": 17,
-                        }
+                        "order_id": "ord-yes-1",
+                        "client_order_id": body["client_order_id"],
+                        "fill_count": "10.00",
+                        "remaining_count": "0.00",
+                        "average_fill_price": "0.4200",
+                        "average_fee_paid": "0.0170",
+                        "ts_ms": 1765740000123,
                     },
                 )
-            # SELL_YES -> side == "no": 5 of 10 filled at NO cost 60c => YES price 0.40
+            # SELL_YES -> side == "ask": 5 of 10 filled at YES price 0.40
+            assert body["side"] == "ask"
             return httpx.Response(
                 201,
                 json={
-                    "order": {
-                        "order_id": "ord-no-2",
-                        "status": "canceled",
-                        "fill_count": 5,
-                        "taker_fill_cost": 300,
-                        "taker_fees": 9,
-                    }
+                    "order_id": "ord-no-2",
+                    "client_order_id": body["client_order_id"],
+                    "fill_count": "5.00",
+                    "remaining_count": "0.00",
+                    "average_fill_price": "0.4000",
+                    "average_fee_paid": "0.0180",
+                    "ts_ms": 1765740000124,
                 },
             )
 
@@ -136,8 +140,8 @@ async def test_kalshi_live_submit_order_cancel_and_balance() -> None:
                 json={"orders": [{"order_id": "rest-1"}, {"order_id": "rest-2"}]},
             )
 
-        if "/portfolio/orders/rest-" in request.url.path and request.method == "DELETE":
-            return httpx.Response(200, json={"order": {"status": "canceled"}})
+        if "/portfolio/events/orders/rest-" in request.url.path and request.method == "DELETE":
+            return httpx.Response(200, json={"order_id": "rest-1", "reduced_by": "10.00"})
 
         return httpx.Response(404, json={"error": "not found"})
 

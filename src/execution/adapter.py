@@ -500,36 +500,25 @@ class KalshiAdapter(ExchangeAdapter):
 
     @staticmethod
     def build_kalshi_order_payload(order: OrderRequest) -> dict[str, Any]:
-        """Build Kalshi `/portfolio/orders` JSON payload from a validated OrderRequest.
+        """Build Kalshi V2 `/portfolio/events/orders` JSON payload from a validated OrderRequest.
 
-        Kalshi represents shorting YES as buying NO at `no_price = 100 - yes_price_cents`.
+        Kalshi V2 quotes every order from the YES side (`bid` = buy YES, `ask` = sell YES)
+        with fixed-point dollar `price` and string `count`.
         """
-        yes_cents = max(1, min(99, round(order.limit_price * 100)))
+        yes_price = max(0.01, min(0.99, round(order.limit_price, 4)))
         tif_map = {
             OrderType.IOC: "immediate_or_cancel",
             OrderType.FOK: "fill_or_kill",
             OrderType.LIMIT: "good_till_canceled",
         }
-        if order.side == OrderSide.BUY_YES:
-            return {
-                "ticker": order.market_id,
-                "client_order_id": order.client_order_id,
-                "action": "buy",
-                "side": "yes",
-                "type": "limit",
-                "count": order.quantity,
-                "yes_price": yes_cents,
-                "time_in_force": tif_map[order.order_type],
-            }
         return {
             "ticker": order.market_id,
             "client_order_id": order.client_order_id,
-            "action": "buy",
-            "side": "no",
-            "type": "limit",
-            "count": order.quantity,
-            "no_price": 100 - yes_cents,
+            "side": "bid" if order.side == OrderSide.BUY_YES else "ask",
+            "count": f"{order.quantity:.2f}",
+            "price": f"{yes_price:.4f}",
             "time_in_force": tif_map[order.order_type],
+            "self_trade_prevention_type": "taker_at_cross",
         }
 
     @staticmethod
@@ -793,7 +782,7 @@ class KalshiAdapter(ExchangeAdapter):
         order: OrderRequest,
         fee_model: FeeModel,
     ) -> OrderFill:
-        """Translate a Kalshi `POST /portfolio/orders` response into a normalized `OrderFill`."""
+        """Translate a Kalshi V2 `POST /portfolio/events/orders` response into `OrderFill`."""
         ord_raw = data.get("order")
         body: dict[str, Any] = ord_raw if isinstance(ord_raw, dict) else data
         order_id = str(body.get("order_id") or f"kalshi-{uuid.uuid4().hex[:10]}")
@@ -802,24 +791,40 @@ class KalshiAdapter(ExchangeAdapter):
         if "fill_count_fp" in body and body["fill_count_fp"] is not None:
             filled_qty = int(round(float(body["fill_count_fp"])))
         elif "fill_count" in body and body["fill_count"] is not None:
-            filled_qty = int(body["fill_count"])
+            filled_qty = int(round(float(body["fill_count"])))
         else:
             taker_fills = int(body.get("taker_fill_count", 0) or 0)
             maker_fills = int(body.get("maker_fill_count", 0) or 0)
             filled_qty = taker_fills + maker_fills
 
-        # Compute cost in USD (supports both fixed-point dollar fields and integer cents)
-        if "taker_fill_cost_dollars" in body or "maker_fill_cost_dollars" in body:
+        # V2 returns `average_fill_price` (YES price) & `average_fee_paid` (per-contract)
+        if body.get("average_fill_price") is not None and filled_qty > 0:
+            avg_yes_price = max(0.0, min(1.0, float(body["average_fill_price"])))
+        elif "taker_fill_cost_dollars" in body or "maker_fill_cost_dollars" in body:
             total_cost_usd = float(body.get("taker_fill_cost_dollars") or 0.0) + float(
                 body.get("maker_fill_cost_dollars") or 0.0
             )
-        else:
-            total_cost_cents = int(body.get("taker_fill_cost", 0) or 0) + int(
-                body.get("maker_fill_cost", 0) or 0
+            unit_cost = total_cost_usd / filled_qty if filled_qty > 0 else order.limit_price
+            avg_yes_price = (
+                unit_cost if order.side == OrderSide.BUY_YES else max(0.0, min(1.0, 1.0 - unit_cost))
             )
-            total_cost_usd = total_cost_cents / 100.0
+        elif (
+            "taker_fill_cost" in body or "maker_fill_cost" in body
+        ) and filled_qty > 0:
+            total_cost_usd = (
+                int(body.get("taker_fill_cost", 0) or 0)
+                + int(body.get("maker_fill_cost", 0) or 0)
+            ) / 100.0
+            unit_cost = total_cost_usd / filled_qty
+            avg_yes_price = (
+                unit_cost if order.side == OrderSide.BUY_YES else max(0.0, min(1.0, 1.0 - unit_cost))
+            )
+        else:
+            avg_yes_price = order.limit_price
 
-        if "taker_fees_dollars" in body or "maker_fees_dollars" in body:
+        if body.get("average_fee_paid") is not None and filled_qty > 0:
+            fee_usd = float(body["average_fee_paid"]) * filled_qty
+        elif "taker_fees_dollars" in body or "maker_fees_dollars" in body:
             fee_usd = float(body.get("taker_fees_dollars") or 0.0) + float(
                 body.get("maker_fees_dollars") or 0.0
             )
@@ -828,26 +833,22 @@ class KalshiAdapter(ExchangeAdapter):
                 int(body.get("taker_fees", 0) or 0) + int(body.get("maker_fees", 0) or 0)
             ) / 100.0
         elif filled_qty > 0:
-            fee_usd = fee_model.total_fee_usd(order.limit_price, filled_qty, order.side)
+            fee_usd = fee_model.total_fee_usd(avg_yes_price, filled_qty, order.side)
         else:
             fee_usd = 0.0
 
-        # Express average_price in YES-price coordinates (for SELL_YES, Kalshi cost is NO cost)
-        if filled_qty > 0 and total_cost_usd > 0.0:
-            unit_cost = total_cost_usd / filled_qty
-            avg_yes_price = (
-                unit_cost if order.side == OrderSide.BUY_YES else max(0.0, min(1.0, 1.0 - unit_cost))
-            )
-        else:
-            avg_yes_price = order.limit_price
-
+        remaining_qty = (
+            int(round(float(body["remaining_count"])))
+            if body.get("remaining_count") is not None
+            else 0
+        )
         if filled_qty >= order.quantity:
             status = OrderStatus.FILLED
         elif filled_qty > 0:
             status = OrderStatus.PARTIAL
         elif raw_status in {"canceled", "cancelled"}:
             status = OrderStatus.CANCELLED
-        elif raw_status == "resting":
+        elif raw_status == "resting" or remaining_qty > 0:
             status = OrderStatus.PENDING
         else:
             status = OrderStatus.CANCELLED
@@ -894,7 +895,7 @@ class KalshiAdapter(ExchangeAdapter):
             raise PermissionError("Kalshi live order blocked: missing Kalshi API credentials")
 
         client = self._get_client()
-        path = "/portfolio/orders"
+        path = "/portfolio/events/orders"
         headers = self.build_auth_headers("POST", path)
         resp = await client.post(path, json=payload, headers=headers)
         if resp.status_code >= 400:
@@ -926,7 +927,7 @@ class KalshiAdapter(ExchangeAdapter):
             raise PermissionError("Kalshi live cancel blocked: missing Kalshi API credentials")
         client = self._get_client()
         safe_id = quote(order_id, safe="")
-        path = f"/portfolio/orders/{safe_id}"
+        path = f"/portfolio/events/orders/{safe_id}"
         headers = self.build_auth_headers("DELETE", path)
         resp = await client.delete(path, headers=headers)
         if resp.status_code == 404:
