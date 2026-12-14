@@ -49,6 +49,7 @@ class OrderType(StrEnum):
 class OrderStatus(StrEnum):
     """Lifecycle status for submitted orders."""
 
+    PENDING = "pending"
     FILLED = "filled"
     PARTIAL = "partial"
     REJECTED = "rejected"

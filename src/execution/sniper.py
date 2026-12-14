@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -265,7 +266,7 @@ class OpeningQuoteSniper:
         open_time: datetime,
         forecast_factory: Callable[[], ForecastDistribution],
     ) -> CachedEventForecast:
-        """Sleep until `open_time - precache_lead_seconds`, then compute and cache forecast."""
+        """Sleep until `open_time - precache_lead_seconds`, compute forecast, and warm sockets."""
         now = self._clock()
         lead_seconds = self.config.precache_lead_seconds
         wait_sec = (open_time - now).total_seconds() - lead_seconds
@@ -278,107 +279,188 @@ class OpeningQuoteSniper:
             )
             await asyncio.sleep(wait_sec)
         distribution = forecast_factory()
-        return self.precache_forecast(
+        entry = self.precache_forecast(
             event_id=event_id,
             rungs=rungs,
             open_time=open_time,
             distribution=distribution,
         )
+        await self.adapter.warm_connection()
+        return entry
 
-    async def on_orderbook_snapshot(self, snapshot: OrderbookSnapshot) -> SniperDecision:
-        """Hot-path handler for incoming L2 rung quotes. Performs zero ML inference."""
-        cached = self._forecast_cache.get(snapshot.event_id)
-        if cached is None:
-            decision = SniperDecision(
-                event_id=snapshot.event_id,
-                market_id=snapshot.market_id,
-                threshold=snapshot.threshold,
-                signal=None,
-                risk_result=None,
-                fill=None,
-                reason="No pre-cached forecast available for event",
-            )
-            self._decisions.append(decision)
-            return decision
+    async def on_orderbook_batch(
+        self, snapshots: list[OrderbookSnapshot]
+    ) -> list[SniperDecision]:
+        """Hot-path batch handler: evaluates all rungs and submits triggered IOCs in parallel.
 
-        signal = self.edge_calculator.evaluate_rung_contract(snapshot, cached.distribution)
-        if signal is None:
-            decision = SniperDecision(
-                event_id=snapshot.event_id,
-                market_id=snapshot.market_id,
-                threshold=snapshot.threshold,
-                signal=None,
-                risk_result=None,
-                fill=None,
-                reason="Executable net edge below threshold, invalid book, or unmatched strike",
-            )
-            self._decisions.append(decision)
-            return decision
+        Highest-edge rungs are sized and reserved first under `_inflight_lock` so shared
+        event notional and correlated PMF caps are strictly respected without blocking
+        across HTTP/WebSocket round-trips.
+        """
+        if not snapshots:
+            return []
+
+        immediate_decisions: list[SniperDecision] = []
+        candidates: list[tuple[OrderbookSnapshot, CachedEventForecast, EdgeSignal]] = []
+
+        for snapshot in snapshots:
+            cached = self._forecast_cache.get(snapshot.event_id)
+            if cached is None:
+                immediate_decisions.append(
+                    SniperDecision(
+                        event_id=snapshot.event_id,
+                        market_id=snapshot.market_id,
+                        threshold=snapshot.threshold,
+                        signal=None,
+                        risk_result=None,
+                        fill=None,
+                        reason="No pre-cached forecast available for event",
+                    )
+                )
+                continue
+
+            signal = self.edge_calculator.evaluate_rung_contract(snapshot, cached.distribution)
+            if signal is None:
+                immediate_decisions.append(
+                    SniperDecision(
+                        event_id=snapshot.event_id,
+                        market_id=snapshot.market_id,
+                        threshold=snapshot.threshold,
+                        signal=None,
+                        risk_result=None,
+                        fill=None,
+                        reason="Executable net edge below threshold, invalid book, or unmatched strike",
+                    )
+                )
+                continue
+
+            candidates.append((snapshot, cached, signal))
+
+        self._decisions.extend(immediate_decisions)
+        if not candidates:
+            return immediate_decisions
+
+        # Prioritize highest net-edge rungs first when allocating shared event caps
+        candidates.sort(key=lambda item: item[2].net_edge, reverse=True)
+
+        approved_batch: list[tuple[OrderbookSnapshot, EdgeSignal, RiskCheckResult, OrderRequest]] = (
+            []
+        )
+        rejected_decisions: list[SniperDecision] = []
 
         async with self._inflight_lock:
             now = self._clock()
-            risk_res = self.risk_manager.check_and_size(
-                signal=signal,
-                market_open_time=cached.open_time,
-                now=now,
-                distribution=cached.distribution,
-            )
-            if not risk_res.approved:
-                decision = SniperDecision(
-                    event_id=snapshot.event_id,
-                    market_id=snapshot.market_id,
-                    threshold=snapshot.threshold,
+            for snapshot, cached, signal in candidates:
+                risk_res = self.risk_manager.check_and_size(
                     signal=signal,
-                    risk_result=risk_res,
-                    fill=None,
-                    reason=risk_res.reason,
+                    market_open_time=cached.open_time,
+                    now=now,
+                    distribution=cached.distribution,
                 )
-                self._decisions.append(decision)
-                return decision
+                if not risk_res.approved:
+                    rejected_decisions.append(
+                        SniperDecision(
+                            event_id=snapshot.event_id,
+                            market_id=snapshot.market_id,
+                            threshold=snapshot.threshold,
+                            signal=signal,
+                            risk_result=risk_res,
+                            fill=None,
+                            reason=risk_res.reason,
+                        )
+                    )
+                    continue
 
-            order = OrderRequest(
-                client_order_id=f"snipe-{uuid.uuid4().hex[:12]}",
-                event_id=signal.event_id,
-                market_id=signal.market_id,
-                threshold=signal.threshold,
-                contract_type=signal.contract_type,
-                upper_threshold=signal.upper_threshold,
-                side=signal.side,
-                limit_price=signal.effective_limit_price,
-                quantity=risk_res.approved_quantity,
-                order_type=self.config.order_type,
-                expected_net_edge=signal.net_edge,
-                model_prob=signal.model_prob,
-                timestamp=now,
-            )
-            fill = await self.adapter.submit_order(order)
-            self.risk_manager.record_fill(fill)
-            self._fills.append(fill)
+                order = OrderRequest(
+                    client_order_id=f"snipe-{uuid.uuid4().hex[:12]}",
+                    event_id=signal.event_id,
+                    market_id=signal.market_id,
+                    threshold=signal.threshold,
+                    contract_type=signal.contract_type,
+                    upper_threshold=signal.upper_threshold,
+                    side=signal.side,
+                    limit_price=signal.effective_limit_price,
+                    quantity=risk_res.approved_quantity,
+                    order_type=self.config.order_type,
+                    expected_net_edge=signal.net_edge,
+                    model_prob=signal.model_prob,
+                    timestamp=now,
+                )
+                self.risk_manager.reserve_order(order, fee_per_contract=signal.fee_per_contract)
+                approved_batch.append((snapshot, signal, risk_res, order))
 
-            logger.info(
-                "[%s] Sniped %s (%s >= %.2f): qty=%d @ %.2f | model=%.3f | net_edge=+%.3f | fee=$%.2f",
-                "DRY-RUN" if fill.is_dry_run else "LIVE",
-                fill.market_id,
-                fill.side.value,
-                fill.threshold,
-                fill.filled_quantity,
-                fill.average_price,
-                signal.model_prob,
-                signal.net_edge,
-                fill.fee_usd,
-            )
+        self._decisions.extend(rejected_decisions)
+        if not approved_batch:
+            return immediate_decisions + rejected_decisions
 
-            decision = SniperDecision(
-                event_id=snapshot.event_id,
-                market_id=snapshot.market_id,
-                threshold=snapshot.threshold,
-                signal=signal,
-                risk_result=risk_res,
-                fill=fill,
-                reason=fill.reason,
-            )
-            self._decisions.append(decision)
-            return decision
+        # Submit all approved IOC orders concurrently outside _inflight_lock
+        raw_results = await asyncio.gather(
+            *(self.adapter.submit_order(order) for _, _, _, order in approved_batch),
+            return_exceptions=True,
+        )
+
+        submitted_decisions: list[SniperDecision] = []
+        async with self._inflight_lock:
+            for (snapshot, signal, risk_res, order), res in zip(
+                approved_batch, raw_results, strict=True
+            ):
+                if isinstance(res, BaseException):
+                    self.risk_manager.release_reservation(order.client_order_id)
+                    logger.error(
+                        "Order submission failed for %s (%s): %s",
+                        order.market_id,
+                        order.client_order_id,
+                        res,
+                    )
+                    submitted_decisions.append(
+                        SniperDecision(
+                            event_id=snapshot.event_id,
+                            market_id=snapshot.market_id,
+                            threshold=snapshot.threshold,
+                            signal=signal,
+                            risk_result=risk_res,
+                            fill=None,
+                            reason=f"Order submission error: {res}",
+                        )
+                    )
+                    continue
+
+                fill = res
+                self.risk_manager.settle_reservation(order.client_order_id, fill)
+                self._fills.append(fill)
+
+                logger.info(
+                    "[%s] Sniped %s (%s >= %.2f): qty=%d @ %.2f | model=%.3f | net_edge=+%.3f | fee=$%.2f",
+                    "DRY-RUN" if fill.is_dry_run else "LIVE",
+                    fill.market_id,
+                    fill.side.value,
+                    fill.threshold,
+                    fill.filled_quantity,
+                    fill.average_price,
+                    signal.model_prob,
+                    signal.net_edge,
+                    fill.fee_usd,
+                )
+
+                submitted_decisions.append(
+                    SniperDecision(
+                        event_id=snapshot.event_id,
+                        market_id=snapshot.market_id,
+                        threshold=snapshot.threshold,
+                        signal=signal,
+                        risk_result=risk_res,
+                        fill=fill,
+                        reason=fill.reason,
+                    )
+                )
+
+        self._decisions.extend(submitted_decisions)
+        return immediate_decisions + rejected_decisions + submitted_decisions
+
+    async def on_orderbook_snapshot(self, snapshot: OrderbookSnapshot) -> SniperDecision:
+        """Hot-path handler for a single incoming L2 rung quote. Performs zero ML inference."""
+        decisions = await self.on_orderbook_batch([snapshot])
+        return decisions[0]
 
     async def trigger_kill_switch_and_cancel(self, reason: str, event_id: str | None = None) -> int:
         """Immediately halt all sniping and cancel open orders on the exchange adapter."""
@@ -390,8 +472,17 @@ class OpeningQuoteSniper:
         self,
         event_id: str,
         timeout_seconds: float | None = None,
+        keep_connected: bool = False,
+        observation_watcher: Callable[[], Awaitable[LiveSensorReading | None]] | None = None,
+        forecast_refresher: Callable[[LiveSensorReading], ForecastDistribution] | None = None,
+        observation_poll_interval_seconds: float = 15.0,
     ) -> SniperRunSummary:
-        """Subscribe to WebSocket quotes for a pre-cached event and snipe mispriced rungs."""
+        """Subscribe to quotes for a pre-cached event and snipe mispriced rungs in parallel.
+
+        If `observation_watcher` and `forecast_refresher` are provided, a background task
+        polls for newer 5-minute ASOS / SPECI updates and atomically refreshes the cached
+        forecast distribution whenever a fresher reading shifts temperature.
+        """
         cached = self._forecast_cache.get(event_id)
         if cached is None:
             raise RuntimeError(
@@ -402,8 +493,8 @@ class OpeningQuoteSniper:
         start_decisions_idx = len(self._decisions)
         start_fills_idx = len(self._fills)
 
-        async def _handle_snapshot(snap: OrderbookSnapshot) -> None:
-            await self.on_orderbook_snapshot(snap)
+        async def _handle_batch(batch: list[OrderbookSnapshot]) -> None:
+            await self.on_orderbook_batch(batch)
             if self.risk_manager.kill_switch_triggered:
                 ws_client.stop()
 
@@ -411,14 +502,44 @@ class OpeningQuoteSniper:
             adapter=self.adapter,
             event_id=event_id,
             rungs=list(cached.rungs),
-            on_snapshot=_handle_snapshot,
+            on_batch=_handle_batch,
         )
 
-        await self.adapter.connect()
+        if not keep_connected:
+            await self.adapter.connect()
+        await self.adapter.warm_connection()
+
+        watcher_task: asyncio.Task[None] | None = None
+        if observation_watcher is not None and forecast_refresher is not None:
+            poll_interval = max(1.0, float(observation_poll_interval_seconds))
+
+            async def _watch_observations() -> None:
+                while not self.risk_manager.kill_switch_triggered:
+                    try:
+                        reading = await observation_watcher()
+                        if reading is not None:
+                            await self.refresh_if_newer_observation(
+                                event_id=event_id,
+                                new_reading=reading,
+                                forecast_factory=forecast_refresher,
+                            )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.debug("Background observation watcher poll failed: %s", exc)
+                    await asyncio.sleep(poll_interval)
+
+            watcher_task = asyncio.create_task(_watch_observations())
+
         try:
             final_cdf = await ws_client.listen(timeout_seconds=timeout_seconds)
         finally:
-            await self.adapter.disconnect()
+            if watcher_task is not None:
+                watcher_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await watcher_task
+            if not keep_connected:
+                await self.adapter.disconnect()
 
         return SniperRunSummary(
             event_id=event_id,

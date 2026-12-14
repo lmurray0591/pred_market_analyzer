@@ -37,9 +37,8 @@ A prioritized backlog of statistical, modeling, data-engineering, and execution 
 
 ## Priority 3 — Production Monitoring, Drift Detection & Shadow Analytics
 
-- [ ] **Shadow audit evaluation CLI (`evaluate-shadow`)**:
-  - *Why:* Join `logs/shadow_audit.jsonl` against realized top-of-hour METAR / NWS CLI settlements to compute live out-of-sample Brier Score, CRPS, Brier Skill Score (BSS) vs. Kalshi opening mid and NBM, and realized market-disagreement correlation (`edge_realized_corr_pearson/spearman`).
-  - *Target files:* `src/data/quality.py`, `src/cli.py`
+- [x] **Shadow audit evaluation CLI (`evaluate-shadow`)**:
+  - *Done:* Implemented `src/data/shadow_eval.py` and `pred-market-sniper evaluate-shadow` joining `logs/shadow_audit.jsonl` (hourly METAR + daily NWS CLI) to compute realized P&L, Win Rate, Model vs. Kalshi Mid Brier/BSS, and market-disagreement Pearson/Spearman correlation.
 - [ ] **Rolling 14-day live drift monitor & auto-halt**:
   - *Why:* NOAA upgrades HRRR/NBM periodically and ASOS sensors get recalibrated. If rolling 14-day live BSS vs. NBM or Kalshi mid drops below threshold, automatically down-weight or halt live trading and alert.
   - *Target files:* `src/execution/risk.py`, `src/data/quality.py`
@@ -51,12 +50,14 @@ A prioritized backlog of statistical, modeling, data-engineering, and execution 
 - [ ] **Fractional Kelly / edge-scaled position sizing**:
   - *Why:* Currently `RiskManager` sizes up to `min(available_size, max_lots_per_trade, ...)` regardless of whether net edge is `+10%` or `+35%`. Fractional Kelly sizing ($f^* = \lambda \cdot \frac{p - c}{1 - c}$) allocates more capital to high-conviction disagreements while reducing variance on marginal trades.
   - *Target files:* `src/execution/risk.py`
-- [ ] **Live background 5-min ASOS/SPECI watcher integrated into `OpeningQuoteSniper.run_event`**:
-  - *Why:* Automatically poll `IEMFiveMinuteASOSClient` during active snipe windows and call `sniper.refresh_if_newer_observation(...)` so intra-hour weather shifts re-price cached distributions in real time.
-  - *Target files:* `src/execution/sniper.py`, `src/cli.py`
-- [ ] **Authentic Kalshi WebSocket L2 streaming & authenticated REST order execution**:
-  - *Why:* Replace REST polling in `KalshiAdapter` with native Kalshi WebSocket L2 orderbook deltas and RSA-PSS signed order placement for low-latency `:00` sniping once shadow performance is validated.
-  - *Target files:* `src/execution/adapter.py`, `src/execution/ws_client.py`
+- [x] **Live background 5-min ASOS/SPECI watcher integrated into `OpeningQuoteSniper.run_event`**:
+  - *Done:* Added `observation_watcher` / `forecast_refresher` background task in `OpeningQuoteSniper.run_event` plus parallel multi-rung IOC submission (`on_orderbook_batch`), `RiskManager` in-flight reservations, and warm HTTP/TLS keep-alive pooling.
+- [ ] **Authenticated Kalshi WebSocket L2 streaming (`wss://.../ws/v2`) & RSA-PSS signed REST order execution**:
+  - *Why:* `KalshiAdapter.apply_kalshi_ws_message` already parses `orderbook_snapshot` and incremental `orderbook_delta` frames, and `OpeningQuoteSniper` submits parallel IOCs over warm HTTP/TLS sockets. What remains for full sub-second live sniping is adding `cryptography` RSA-PSS request/WS handshake signing using your Kalshi API key + private PEM to stream live authenticated `orderbook_delta` feeds and execute `POST /portfolio/orders` / `DELETE /portfolio/orders`.
+  - *Target files:* `src/execution/adapter.py`, `pyproject.toml`
+- [ ] **US-East (`us-east-1`) VPS deployment (systemd / Docker)**:
+  - *Why:* Running from a local laptop over Wi-Fi adds ~60–150ms of round-trip network latency to Kalshi's matching engine compared to ~2–10ms from a US-East cloud VPS, increasing adverse selection on stale opening quotes. Package a minimal Docker/systemd runner with automated hourly/daily scheduling and log rotation.
+  - *Target files:* `Dockerfile`, `deploy/`
 - [ ] **Cross-rung arbitrage execution module**:
   - *Why:* `EventOrderbookState` already detects vertical-spread monotonicity violations (`higher_best_bid > lower_best_ask`), but does not yet submit paired atomic IOC legs when gross lock-in exceeds 2x taker fees.
   - *Target files:* `src/execution/ws_client.py`, `src/execution/sniper.py`

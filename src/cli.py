@@ -652,20 +652,20 @@ async def run_live_dry_run(
                 mode_label=mode_label,
                 quality_result=quality,
             )
+
+        # Stream live public Kalshi quotes through OpeningQuoteSniper reusing the warm HTTP/TLS pool
+        sniper = OpeningQuoteSniper(adapter=adapter, config=config)
+        sniper.precache_forecast(
+            event_id=event_id,
+            rungs=rungs,
+            open_time=open_time,
+            distribution=blended_dist,
+            observation_time=feature_snap.live.observed_at,
+            live_temp_f=feature_snap.live.actual_value,
+        )
+        summary = await sniper.run_event(event_id, keep_connected=True)
     finally:
         await adapter.disconnect()
-
-    # Now stream live public Kalshi quotes through the real OpeningQuoteSniper in DRY-RUN mode
-    sniper = OpeningQuoteSniper(adapter=adapter, config=config)
-    sniper.precache_forecast(
-        event_id=event_id,
-        rungs=rungs,
-        open_time=open_time,
-        distribution=blended_dist,
-        observation_time=feature_snap.live.observed_at,
-        live_temp_f=feature_snap.live.actual_value,
-    )
-    summary = await sniper.run_event(event_id)
 
     print(
         f"\n=== Sniper Session Summary (DRY-RUN) ===\n"

@@ -2,6 +2,14 @@
 
 All notable changes to `pred_market_analyzer` are documented in this file.
 
+## [0.2.2] - 2026-12-14
+
+### Low-Latency Execution & Concurrency
+- **Parallel multi-rung IOC order submission (`src/execution/sniper.py`, `src/execution/risk.py`, `src/execution/ws_client.py`, `src/execution/adapter.py`)**: Added `OpeningQuoteSniper.on_orderbook_batch`, `OrderbookWebSocketClient(on_batch=...)`, and `KalshiAdapter.stream_orderbook_batches` so all triggered rungs in a poll/WS burst are evaluated by descending `net_edge`, reserved atomically via `RiskManager.reserve_order` / `settle_reservation` / `release_reservation`, and submitted concurrently via `asyncio.gather` outside `_inflight_lock`.
+- **Warm HTTP/TLS connection pooling (`src/execution/adapter.py`, `src/execution/sniper.py`, `src/cli.py`)**: Configured `httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60.0)` in `KalshiAdapter`, added `warm_connection()` (`GET /exchange/status`) invoked after pre-caching and before listening, and kept the warm pool open into `sniper.run_event(..., keep_connected=True)` in `run_live_dry_run`.
+- **Kalshi WebSocket v2 L2 delta state machine (`src/execution/adapter.py`)**: Added `KalshiAdapter.apply_kalshi_ws_message` supporting both `orderbook_snapshot` and incremental `orderbook_delta` payloads (fixed-point dollar and legacy cent formats, translating NO deltas to YES asks).
+- **Background 5-min ASOS/SPECI observation watcher (`src/execution/sniper.py`)**: Added optional `observation_watcher` / `forecast_refresher` background task in `OpeningQuoteSniper.run_event` to refresh cached distributions mid-window when a fresher observation shifts temperature.
+
 ## [0.2.1] - 2026-12-11
 
 ### Production Guardrails & Calibration Diagnostics

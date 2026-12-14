@@ -22,6 +22,7 @@ from src.schemas import (
 logger = logging.getLogger(__name__)
 
 SnapshotCallback = Callable[[OrderbookSnapshot], Awaitable[None]]
+BatchSnapshotCallback = Callable[[list[OrderbookSnapshot]], Awaitable[None]]
 CDFCallback = Callable[[MarketImpliedCDF], Awaitable[None]]
 
 
@@ -191,6 +192,7 @@ class OrderbookWebSocketClient:
         event_id: str,
         rungs: list[MarketRung],
         on_snapshot: SnapshotCallback | None = None,
+        on_batch: BatchSnapshotCallback | None = None,
         on_cdf_update: CDFCallback | None = None,
     ) -> None:
         self.adapter = adapter
@@ -198,6 +200,7 @@ class OrderbookWebSocketClient:
         self.rungs = sorted(rungs, key=lambda r: r.threshold)
         self.state = EventOrderbookState(event_id=event_id, rungs=self.rungs)
         self._on_snapshot = on_snapshot
+        self._on_batch = on_batch
         self._on_cdf_update = on_cdf_update
         self._stop_event = asyncio.Event()
         self._updates_processed = 0
@@ -215,16 +218,26 @@ class OrderbookWebSocketClient:
         self._stop_event.clear()
 
         async def _consume() -> None:
-            async for snapshot in self.adapter.stream_orderbook_updates(self.rungs):
+            async for batch in self.adapter.stream_orderbook_batches(self.rungs):
                 if self._stop_event.is_set():
                     break
-                self.state.update_snapshot(snapshot)
-                self._updates_processed += 1
+                if not batch:
+                    continue
+                for snapshot in batch:
+                    self.state.update_snapshot(snapshot)
+                    self._updates_processed += 1
 
-                if self._on_snapshot is not None:
-                    await self._on_snapshot(snapshot)
+                if self._on_batch is not None:
+                    await self._on_batch(batch)
+                elif self._on_snapshot is not None:
+                    for snapshot in batch:
+                        if self._stop_event.is_set():
+                            break
+                        await self._on_snapshot(snapshot)
+
                 if self._on_cdf_update is not None:
-                    cdf = self.state.reconstruct_market_implied_cdf(now=snapshot.timestamp)
+                    latest_ts = max(s.timestamp for s in batch)
+                    cdf = self.state.reconstruct_market_implied_cdf(now=latest_ts)
                     await self._on_cdf_update(cdf)
 
         if timeout_seconds is not None:

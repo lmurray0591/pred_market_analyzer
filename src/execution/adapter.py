@@ -48,6 +48,10 @@ class ExchangeAdapter(ABC):
     async def connect(self) -> None:
         """Establish REST/WS session resources."""
 
+    async def warm_connection(self) -> None:
+        """Pre-warm HTTP/TLS sockets ahead of market open (no-op by default)."""
+        return None
+
     @abstractmethod
     async def disconnect(self) -> None:
         """Cleanly close active network resources."""
@@ -79,6 +83,13 @@ class ExchangeAdapter(ABC):
         self, rungs: list[MarketRung]
     ) -> AsyncIterator[OrderbookSnapshot]:
         """Yield live OrderbookSnapshots across all rungs of an event."""
+
+    async def stream_orderbook_batches(
+        self, rungs: list[MarketRung]
+    ) -> AsyncIterator[list[OrderbookSnapshot]]:
+        """Yield batches of concurrent OrderbookSnapshots (defaults to 1-element batches)."""
+        async for snap in self.stream_orderbook_updates(rungs):
+            yield [snap]
 
 
 class PaperExchangeAdapter(ExchangeAdapter):
@@ -348,6 +359,11 @@ class KalshiAdapter(ExchangeAdapter):
             self._managed_http_client = httpx.AsyncClient(
                 base_url=self.credentials.base_url.rstrip("/"),
                 timeout=self.http_timeout,
+                limits=httpx.Limits(
+                    max_connections=32,
+                    max_keepalive_connections=16,
+                    keepalive_expiry=60.0,
+                ),
                 headers={"User-Agent": "pred-market-analyzer/0.1"},
             )
         return self._managed_http_client
@@ -360,6 +376,15 @@ class KalshiAdapter(ExchangeAdapter):
             self.dry_run,
             self.credentials.base_url,
         )
+
+    async def warm_connection(self) -> None:
+        """Pre-establish TCP+TLS keep-alive socket with Kalshi before `:00` open."""
+        client = self._get_client()
+        try:
+            await client.get("/exchange/status")
+            logger.debug("KalshiAdapter HTTP/TLS connection warmed")
+        except Exception as exc:
+            logger.debug("KalshiAdapter warm_connection probe failed (non-fatal): %s", exc)
 
     async def disconnect(self) -> None:
         self._connected = False
@@ -460,6 +485,97 @@ class KalshiAdapter(ExchangeAdapter):
             bids=bids,
             asks=asks,
             sequence=seq_val,
+        )
+
+    @classmethod
+    def apply_kalshi_ws_message(
+        cls,
+        raw_message: dict[str, Any],
+        current_snapshot: OrderbookSnapshot | None,
+        event_id: str,
+        threshold: float,
+        market_id: str | None = None,
+    ) -> OrderbookSnapshot | None:
+        """Apply a Kalshi WebSocket v2 `orderbook_snapshot` or `orderbook_delta` message.
+
+        Supports both fixed-point dollar fields (`price_dollars`, `delta_fp`) and legacy
+        integer-cent fields (`price`, `delta`). A delta on `side == "no"` updates the
+        corresponding YES ask level at `1.0 - price`.
+        """
+        msg_type = str(raw_message.get("type", "")).lower()
+        body_raw = raw_message.get("msg")
+        body: dict[str, Any] = body_raw if isinstance(body_raw, dict) else raw_message
+        seq_raw = raw_message.get("seq", body.get("seq"))
+        seq_val = int(seq_raw) if seq_raw is not None else None
+        resolved_market_id = str(
+            market_id or body.get("market_ticker") or body.get("ticker") or ""
+        )
+
+        if msg_type == "orderbook_snapshot":
+            return cls.parse_kalshi_orderbook_message(
+                body,
+                event_id=event_id,
+                threshold=threshold,
+                market_id=resolved_market_id,
+                sequence=seq_val,
+            )
+
+        if msg_type != "orderbook_delta":
+            return None
+
+        base = current_snapshot or OrderbookSnapshot(
+            market_id=resolved_market_id,
+            event_id=event_id,
+            threshold=threshold,
+            bids=[],
+            asks=[],
+            sequence=0,
+        )
+        side = str(body.get("side", "")).lower()
+        if side not in {"yes", "no"}:
+            return None
+
+        if "price_dollars" in body and body["price_dollars"] is not None:
+            raw_price = float(body["price_dollars"])
+        elif "price" in body and body["price"] is not None:
+            p_val = float(body["price"])
+            raw_price = p_val / 100.0 if p_val > 1.0 else p_val
+        else:
+            return None
+
+        if "delta_fp" in body and body["delta_fp"] is not None:
+            delta_qty = int(round(float(body["delta_fp"])))
+        elif "delta" in body and body["delta"] is not None:
+            delta_qty = int(round(float(body["delta"])))
+        else:
+            return None
+
+        target_price = round(raw_price if side == "yes" else (1.0 - raw_price), 4)
+        if not (0.0 <= target_price <= 1.0):
+            return None
+
+        is_bid = side == "yes"
+        levels = list(base.bids if is_bid else base.asks)
+        existing_size = 0
+        remaining_levels: list[OrderbookLevel] = []
+        for lvl in levels:
+            if abs(lvl.price - target_price) <= 1e-6:
+                existing_size = lvl.size
+            else:
+                remaining_levels.append(lvl)
+
+        new_size = existing_size + delta_qty
+        if new_size > 0:
+            remaining_levels.append(OrderbookLevel(price=target_price, size=new_size))
+
+        return OrderbookSnapshot(
+            market_id=resolved_market_id or base.market_id,
+            event_id=event_id,
+            threshold=threshold,
+            timestamp=datetime.now(UTC),
+            bids=remaining_levels if is_bid else list(base.bids),
+            asks=remaining_levels if not is_bid else list(base.asks),
+            sequence=seq_val if seq_val is not None else (base.sequence + 1),
         )
 
     async def fetch_open_events_for_series(
@@ -603,13 +719,13 @@ class KalshiAdapter(ExchangeAdapter):
             return 0
         raise NotImplementedError("Live Kalshi batch cancel endpoint is stubbed")
 
-    async def stream_orderbook_updates(
+    async def stream_orderbook_batches(
         self, rungs: list[MarketRung]
-    ) -> AsyncIterator[OrderbookSnapshot]:
-        """Stream live Kalshi L2 orderbooks across all event rungs via public REST polling.
+    ) -> AsyncIterator[list[OrderbookSnapshot]]:
+        """Stream live Kalshi L2 orderbook batches across all event rungs concurrently.
 
-        Zero authentication is required for read-only orderbooks. Set `max_polls` to bound
-        the session or stop via `OrderbookWebSocketClient.stop()`.
+        Yielding the full poll batch at once allows `OpeningQuoteSniper.on_orderbook_batch`
+        to evaluate all rungs and submit triggered IOC orders in parallel via `asyncio.gather`.
         """
         ordered_rungs = sorted(rungs, key=lambda r: r.threshold)
         polls_done = 0
@@ -620,18 +736,32 @@ class KalshiAdapter(ExchangeAdapter):
             self.max_polls,
         )
         while self.max_polls is None or polls_done < self.max_polls:
-            snapshots = await asyncio.gather(
-                *(
-                    self.fetch_orderbook(r.market_id, r.event_id, r.threshold)
-                    for r in ordered_rungs
+            snapshots = list(
+                await asyncio.gather(
+                    *(
+                        self.fetch_orderbook(r.market_id, r.event_id, r.threshold)
+                        for r in ordered_rungs
+                    )
                 )
             )
-            for snap in snapshots:
-                yield snap
+            if snapshots:
+                yield snapshots
             polls_done += 1
             if self.max_polls is not None and polls_done >= self.max_polls:
                 break
             await asyncio.sleep(self.poll_interval_seconds)
+
+    async def stream_orderbook_updates(
+        self, rungs: list[MarketRung]
+    ) -> AsyncIterator[OrderbookSnapshot]:
+        """Stream live Kalshi L2 orderbooks across all event rungs via public REST polling.
+
+        Zero authentication is required for read-only orderbooks. Set `max_polls` to bound
+        the session or stop via `OrderbookWebSocketClient.stop()`.
+        """
+        async for batch in self.stream_orderbook_batches(rungs):
+            for snap in batch:
+                yield snap
 
 
 class PolymarketCredentials(BaseModel):

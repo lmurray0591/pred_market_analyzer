@@ -15,7 +15,9 @@ from src.schemas import (
     EdgeSignal,
     ForecastDistribution,
     OrderFill,
+    OrderRequest,
     OrderSide,
+    OrderStatus,
     RiskLimits,
     contract_resolves_yes,
 )
@@ -45,6 +47,11 @@ class RiskManager:
         self._event_lots: dict[str, int] = defaultdict(int)
         self._event_notional_usd: dict[str, float] = defaultdict(float)
         self._event_positions: dict[str, list[OrderFill]] = defaultdict(list)
+
+        self._pending_reservations: dict[str, OrderFill] = {}
+        self._pending_rung_lots: dict[tuple[str, str], int] = defaultdict(int)
+        self._pending_event_lots: dict[str, int] = defaultdict(int)
+        self._pending_event_notional_usd: dict[str, float] = defaultdict(float)
 
     def _roll_day_if_needed(self, trade_date: date) -> None:
         if self._current_day is None:
@@ -134,7 +141,11 @@ class RiskManager:
             np.asarray(distribution.deltas, dtype=np.float64)
         )
         total_pnl = np.zeros(len(outcome_values), dtype=np.float64)
-        for fill in self._event_positions.get(event_id, []):
+        positions = list(self._event_positions.get(event_id, []))
+        for pending in self._pending_reservations.values():
+            if pending.event_id == event_id:
+                positions.append(pending)
+        for fill in positions:
             if fill.filled_quantity <= 0:
                 continue
             fee_per_ct = fill.fee_usd / fill.filled_quantity
@@ -219,7 +230,11 @@ class RiskManager:
                 )
 
         rung_key = (signal.event_id, signal.market_id)
-        remaining_rung = self.limits.max_lots_per_rung - self._rung_lots[rung_key]
+        remaining_rung = (
+            self.limits.max_lots_per_rung
+            - self._rung_lots[rung_key]
+            - self._pending_rung_lots[rung_key]
+        )
         if remaining_rung <= 0:
             return RiskCheckResult(
                 approved=False,
@@ -227,7 +242,11 @@ class RiskManager:
                 reason=f"Per-rung lot cap reached ({self.limits.max_lots_per_rung})",
             )
 
-        remaining_event = self.limits.max_lots_per_event - self._event_lots[signal.event_id]
+        remaining_event = (
+            self.limits.max_lots_per_event
+            - self._event_lots[signal.event_id]
+            - self._pending_event_lots[signal.event_id]
+        )
         if remaining_event <= 0:
             return RiskCheckResult(
                 approved=False,
@@ -237,7 +256,9 @@ class RiskManager:
 
         unit_risk = signal.contract_cost_usd + signal.fee_per_contract
         remaining_notional = (
-            self.limits.max_notional_per_event_usd - self._event_notional_usd[signal.event_id]
+            self.limits.max_notional_per_event_usd
+            - self._event_notional_usd[signal.event_id]
+            - self._pending_event_notional_usd[signal.event_id]
         )
         if remaining_notional <= 1e-9 or unit_risk <= 0.0:
             return RiskCheckResult(
@@ -308,6 +329,62 @@ class RiskManager:
             return RiskCheckResult(approved=False, approved_quantity=0, reason="Zero sized order")
 
         return RiskCheckResult(approved=True, approved_quantity=int(qty))
+
+    def reserve_order(self, order: OrderRequest, fee_per_contract: float = 0.0) -> None:
+        """Reserve lot, notional, and correlated PMF capacity while an order is in flight."""
+        if order.quantity <= 0 or order.client_order_id in self._pending_reservations:
+            return
+        unit_cost = (
+            order.limit_price if order.side == OrderSide.BUY_YES else (1.0 - order.limit_price)
+        )
+        fee_usd = max(0.0, float(fee_per_contract)) * order.quantity
+        pending_fill = OrderFill(
+            order_id=f"pending-{order.client_order_id}",
+            client_order_id=order.client_order_id,
+            event_id=order.event_id,
+            market_id=order.market_id,
+            threshold=order.threshold,
+            contract_type=order.contract_type,
+            upper_threshold=order.upper_threshold,
+            side=order.side,
+            status=OrderStatus.PENDING,
+            filled_quantity=order.quantity,
+            average_price=order.limit_price,
+            fee_usd=fee_usd,
+            is_dry_run=True,
+        )
+        self._pending_reservations[order.client_order_id] = pending_fill
+        rung_key = (order.event_id, order.market_id)
+        self._pending_rung_lots[rung_key] += order.quantity
+        self._pending_event_lots[order.event_id] += order.quantity
+        self._pending_event_notional_usd[order.event_id] += unit_cost * order.quantity + fee_usd
+
+    def release_reservation(self, client_order_id: str) -> None:
+        """Release a previously reserved in-flight order without recording a fill."""
+        pending = self._pending_reservations.pop(client_order_id, None)
+        if pending is None:
+            return
+        rung_key = (pending.event_id, pending.market_id)
+        self._pending_rung_lots[rung_key] = max(
+            0, self._pending_rung_lots[rung_key] - pending.filled_quantity
+        )
+        self._pending_event_lots[pending.event_id] = max(
+            0, self._pending_event_lots[pending.event_id] - pending.filled_quantity
+        )
+        unit_cost = (
+            pending.average_price
+            if pending.side == OrderSide.BUY_YES
+            else (1.0 - pending.average_price)
+        )
+        reserved_notional = unit_cost * pending.filled_quantity + pending.fee_usd
+        self._pending_event_notional_usd[pending.event_id] = max(
+            0.0, self._pending_event_notional_usd[pending.event_id] - reserved_notional
+        )
+
+    def settle_reservation(self, client_order_id: str, fill: OrderFill) -> None:
+        """Release an in-flight reservation and record the realized exchange fill."""
+        self.release_reservation(client_order_id)
+        self.record_fill(fill)
 
     def record_fill(self, fill: OrderFill) -> None:
         """Update live per-rung, per-event, and correlated position ledgers after a fill."""
