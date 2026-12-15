@@ -349,3 +349,59 @@ async def test_run_event_background_observation_watcher_refreshes_forecast() -> 
     assert cached is not None
     assert cached.live_temp_f == pytest.approx(62.0)
     assert cached.distribution.source == "ensemble_refreshed"
+
+
+def test_risk_manager_persists_exposure_across_restarts(tmp_path) -> None:
+    from src.execution.risk import RiskManager
+    from src.schemas import EdgeSignal, OrderSide, OrderStatus
+
+    state_file = tmp_path / "risk_state_live.json"
+    limits = RiskLimits(
+        min_net_edge=0.05,
+        max_lots_per_trade=10,
+        max_lots_per_rung=10,
+        max_lots_per_event=50,
+        max_notional_per_event_usd=100.0,
+        snipe_window_seconds=900.0,
+    )
+    now = datetime(2026, 12, 15, 1, 2, tzinfo=UTC)
+
+    rm1 = RiskManager(limits=limits, state_path=state_file)
+    rm1.record_fill(
+        OrderFill(
+            order_id="ord-1",
+            client_order_id="cid-1",
+            event_id="KXTEMPNYCHS-26DEC1421",
+            market_id="KXTEMPNYCHS-26DEC1421-T60.99",
+            threshold=61.0,
+            side=OrderSide.BUY_YES,
+            status=OrderStatus.FILLED,
+            filled_quantity=10,
+            average_price=0.45,
+            fee_usd=0.18,
+            is_dry_run=False,
+        )
+    )
+    assert state_file.exists()
+
+    # Simulate a new process 5 minutes later loading the same state file
+    rm2 = RiskManager(limits=limits, state_path=state_file)
+    assert rm2.rung_exposure_lots("KXTEMPNYCHS-26DEC1421", "KXTEMPNYCHS-26DEC1421-T60.99") == 10
+
+    sig = EdgeSignal(
+        event_id="KXTEMPNYCHS-26DEC1421",
+        market_id="KXTEMPNYCHS-26DEC1421-T60.99",
+        threshold=61.0,
+        side=OrderSide.BUY_YES,
+        model_prob=0.80,
+        executable_price=0.45,
+        fee_per_contract=0.018,
+        gross_edge=0.35,
+        net_edge=0.33,
+        available_size=20,
+        timestamp=now,
+    )
+    res = rm2.check_and_size(sig, market_open_time=now, now=now)
+    assert res.approved is False
+    assert res.reason is not None and "Per-rung lot cap reached" in res.reason
+

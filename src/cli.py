@@ -34,6 +34,7 @@ from src.models.daily import (
 )
 from src.execution.adapter import KalshiAdapter, KalshiCredentials, PaperExchangeAdapter
 from src.execution.edge import EdgeCalculator, KalshiFeeModel
+from src.execution.risk import RiskManager
 from src.execution.sniper import OpeningQuoteSniper
 from src.models.base import DEFAULT_DELTAS
 from src.models.benchmark_feed import GaussianBenchmarkAdapter, NBMStationBulletinParser
@@ -691,7 +692,12 @@ async def _run_kalshi_hourly_session(
             )
 
         # Stream live public Kalshi quotes through OpeningQuoteSniper reusing the warm HTTP/TLS pool
-        sniper = OpeningQuoteSniper(adapter=adapter, config=config)
+        risk_mgr = (
+            RiskManager(limits=config.risk_limits, state_path="logs/risk_state_live.json")
+            if is_live
+            else RiskManager(limits=config.risk_limits)
+        )
+        sniper = OpeningQuoteSniper(adapter=adapter, config=config, risk_manager=risk_mgr)
         sniper.precache_forecast(
             event_id=event_id,
             rungs=rungs,

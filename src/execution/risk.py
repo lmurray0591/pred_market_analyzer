@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import math
 from collections import defaultdict
 from datetime import UTC, date, datetime
+from pathlib import Path
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict
@@ -36,8 +38,13 @@ class RiskCheckResult(BaseModel):
 class RiskManager:
     """Enforces lot caps, notional caps, correlated PMF worst-case loss caps, and kill switch."""
 
-    def __init__(self, limits: RiskLimits | None = None) -> None:
+    def __init__(
+        self,
+        limits: RiskLimits | None = None,
+        state_path: str | Path | None = None,
+    ) -> None:
         self.limits = limits or RiskLimits()
+        self.state_path = Path(state_path) if state_path is not None else None
         self._current_day: date | None = None
         self._daily_realized_pnl_usd: float = 0.0
         self._kill_switch_triggered: bool = False
@@ -52,6 +59,9 @@ class RiskManager:
         self._pending_rung_lots: dict[tuple[str, str], int] = defaultdict(int)
         self._pending_event_lots: dict[str, int] = defaultdict(int)
         self._pending_event_notional_usd: dict[str, float] = defaultdict(float)
+
+        if self.state_path is not None:
+            self._load_state()
 
     def _roll_day_if_needed(self, trade_date: date) -> None:
         if self._current_day is None:
@@ -386,6 +396,58 @@ class RiskManager:
         self.release_reservation(client_order_id)
         self.record_fill(fill)
 
+    def _load_state(self) -> None:
+        if self.state_path is None or not self.state_path.exists():
+            return
+        try:
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        day_raw = raw.get("current_day")
+        if isinstance(day_raw, str) and day_raw:
+            self._current_day = date.fromisoformat(day_raw)
+        self._daily_realized_pnl_usd = float(raw.get("daily_realized_pnl_usd", 0.0))
+        self._kill_switch_triggered = bool(raw.get("kill_switch_triggered", False))
+        self._kill_switch_reason = raw.get("kill_switch_reason")
+
+        for fill_raw in raw.get("fills", []):
+            fill = OrderFill.model_validate(fill_raw)
+            if fill.filled_quantity <= 0:
+                continue
+            rung_key = (fill.event_id, fill.market_id)
+            self._rung_lots[rung_key] += fill.filled_quantity
+            self._event_lots[fill.event_id] += fill.filled_quantity
+            unit_cost = (
+                fill.average_price if fill.side == OrderSide.BUY_YES else (1.0 - fill.average_price)
+            )
+            self._event_notional_usd[fill.event_id] += (
+                unit_cost * fill.filled_quantity + fill.fee_usd
+            )
+            self._event_positions[fill.event_id].append(fill)
+
+    def _save_state(self) -> None:
+        if self.state_path is None:
+            return
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        all_fills = [
+            fill.model_dump(mode="json")
+            for fills in self._event_positions.values()
+            for fill in fills
+        ]
+        # Keep only the most recent 500 fills to bound file size
+        if len(all_fills) > 500:
+            all_fills = all_fills[-500:]
+        payload = {
+            "current_day": self._current_day.isoformat() if self._current_day else None,
+            "daily_realized_pnl_usd": self._daily_realized_pnl_usd,
+            "kill_switch_triggered": self._kill_switch_triggered,
+            "kill_switch_reason": self._kill_switch_reason,
+            "fills": all_fills,
+        }
+        tmp_path = self.state_path.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+        tmp_path.replace(self.state_path)
+
     def record_fill(self, fill: OrderFill) -> None:
         """Update live per-rung, per-event, and correlated position ledgers after a fill."""
         if fill.filled_quantity <= 0:
@@ -399,6 +461,7 @@ class RiskManager:
         )
         self._event_notional_usd[fill.event_id] += unit_cost * fill.filled_quantity + fill.fee_usd
         self._event_positions[fill.event_id].append(fill)
+        self._save_state()
 
     def rung_exposure_lots(self, event_id: str, market_id: str) -> int:
         return self._rung_lots[(event_id, market_id)]
