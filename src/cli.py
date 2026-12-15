@@ -169,8 +169,44 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--snipe-window",
         type=float,
-        default=3600.0,
-        help="Snipe window in seconds from market open for live-dry-run (default: 3600s).",
+        default=None,
+        help=(
+            "Snipe window in seconds from market open "
+            "(default: 180s for live-snipe, 3600s for live-dry-run/daily-dry-run, 900s otherwise)."
+        ),
+    )
+    parser.add_argument(
+        "--max-rungs-per-event",
+        type=int,
+        default=None,
+        help="Maximum distinct rungs traded per event (default: 1 for live-snipe, unlimited otherwise).",
+    )
+    parser.add_argument(
+        "--min-price",
+        type=float,
+        default=None,
+        help="Minimum executable YES price (default: 0.25 for live-snipe, 0.02 otherwise).",
+    )
+    parser.add_argument(
+        "--max-price",
+        type=float,
+        default=None,
+        help="Maximum executable YES price (default: 0.75 for live-snipe, 0.98 otherwise).",
+    )
+    parser.add_argument(
+        "--require-two-sided",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Reject one-sided stub orderbooks (default: True for live-snipe, False otherwise).",
+    )
+    parser.add_argument(
+        "--max-obs-age-minutes",
+        type=float,
+        default=None,
+        help=(
+            "Maximum weather observation age in minutes for data quality gate "
+            "(default: 15.0 for live-snipe, 75.0 otherwise)."
+        ),
     )
     parser.add_argument(
         "--benchmark-only",
@@ -217,6 +253,51 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Train station bundle on SyntheticWeatherGenerator instead of live IEM/Open-Meteo.",
     )
     return parser
+
+
+def resolve_cli_runtime_settings(args: argparse.Namespace) -> tuple[RiskLimits, float]:
+    """Resolve command-aware RiskLimits and max observation age (tight defaults for live-snipe)."""
+    is_live_snipe = args.command == "live-snipe"
+    if args.snipe_window is not None:
+        snipe_window = float(args.snipe_window)
+    elif is_live_snipe:
+        snipe_window = 180.0
+    elif args.command in ("live-dry-run", "daily-dry-run"):
+        snipe_window = 3600.0
+    else:
+        snipe_window = 900.0
+
+    max_rungs_per_event = (
+        args.max_rungs_per_event
+        if args.max_rungs_per_event is not None
+        else (1 if is_live_snipe else None)
+    )
+    min_price = float(args.min_price) if args.min_price is not None else (0.25 if is_live_snipe else 0.02)
+    max_price = float(args.max_price) if args.max_price is not None else (0.75 if is_live_snipe else 0.98)
+    require_two_sided = (
+        bool(args.require_two_sided) if args.require_two_sided is not None else is_live_snipe
+    )
+    max_obs_age_minutes = (
+        float(args.max_obs_age_minutes)
+        if args.max_obs_age_minutes is not None
+        else (15.0 if is_live_snipe else 75.0)
+    )
+
+    limits = RiskLimits(
+        max_lots_per_trade=args.max_lots,
+        max_lots_per_rung=args.max_lots,
+        max_lots_per_event=max(args.max_lots * 5, 500),
+        max_notional_per_event_usd=args.max_notional_per_event,
+        max_event_worst_case_loss_usd=args.max_worst_case_loss,
+        daily_max_loss_usd=args.daily_max_loss,
+        min_net_edge=args.min_net_edge,
+        snipe_window_seconds=snipe_window,
+        min_executable_price=min_price,
+        max_executable_price=max_price,
+        require_two_sided_book=require_two_sided,
+        max_rungs_per_event=max_rungs_per_event,
+    )
+    return limits, max_obs_age_minutes
 
 
 def run_synthetic_backtest(
@@ -480,6 +561,7 @@ async def _run_kalshi_hourly_session(
     shadow_log_path: str | Path | None = "logs/shadow_audit.jsonl",
     credentials: KalshiCredentials | None = None,
     allow_live: bool = False,
+    max_observation_age_minutes: float | None = None,
 ) -> None:
     """Run OpeningQuoteSniper on live NOAA + Kalshi hourly ladders (DRY-RUN or LIVE)."""
     is_live = not config.is_dry_run
@@ -546,7 +628,10 @@ async def _run_kalshi_hourly_session(
         )
 
         # Pre-inference data quality gate (staleness, physical bounds, sensor jump sanity)
-        quality = validate_feature_snapshot(feature_snap)
+        quality = validate_feature_snapshot(
+            feature_snap,
+            max_observation_age_minutes=max_observation_age_minutes,
+        )
         if not quality.passed:
             logger.error(
                 "Data quality gate FAILED for %s (%s): %s",
@@ -736,6 +821,7 @@ async def run_live_dry_run(
     config: SniperConfig,
     model_dir: str | Path = "models",
     shadow_log_path: str | Path | None = "logs/shadow_audit.jsonl",
+    max_observation_age_minutes: float | None = None,
 ) -> None:
     """Run OpeningQuoteSniper strictly in DRY-RUN against live NOAA + Kalshi orderbook feeds."""
     await _run_kalshi_hourly_session(
@@ -749,6 +835,7 @@ async def run_live_dry_run(
         shadow_log_path=shadow_log_path,
         credentials=None,
         allow_live=False,
+        max_observation_age_minutes=max_observation_age_minutes,
     )
 
 
@@ -762,6 +849,7 @@ async def run_live_snipe(
     model_dir: str | Path = "models",
     shadow_log_path: str | Path | None = "logs/shadow_audit.jsonl",
     credentials: KalshiCredentials | None = None,
+    max_observation_age_minutes: float | None = None,
 ) -> None:
     """Run OpeningQuoteSniper on live Kalshi hourly ladders (supports --live with RSA-PSS auth)."""
     await _run_kalshi_hourly_session(
@@ -775,6 +863,7 @@ async def run_live_snipe(
         shadow_log_path=shadow_log_path,
         credentials=credentials,
         allow_live=True,
+        max_observation_age_minutes=max_observation_age_minutes,
     )
 
 
@@ -1011,21 +1100,7 @@ def main() -> None:
     args = _build_parser().parse_args()
 
     mode = TradingMode.DRY_RUN if args.dry_run else TradingMode.LIVE
-    snipe_window = (
-        args.snipe_window
-        if args.command in ("live-dry-run", "live-snipe", "daily-dry-run")
-        else 900.0
-    )
-    limits = RiskLimits(
-        max_lots_per_trade=args.max_lots,
-        max_lots_per_rung=args.max_lots,
-        max_lots_per_event=max(args.max_lots * 5, 500),
-        max_notional_per_event_usd=args.max_notional_per_event,
-        max_event_worst_case_loss_usd=args.max_worst_case_loss,
-        daily_max_loss_usd=args.daily_max_loss,
-        min_net_edge=args.min_net_edge,
-        snipe_window_seconds=snipe_window,
-    )
+    limits, max_obs_age_minutes = resolve_cli_runtime_settings(args)
     config = SniperConfig(
         exchange=ExchangeName.KALSHI
         if args.command in ("live-dry-run", "live-snipe", "daily-dry-run")
@@ -1096,6 +1171,7 @@ def main() -> None:
                 model_dir=args.model_dir,
                 shadow_log_path=args.shadow_log or None,
                 credentials=credentials,
+                max_observation_age_minutes=max_obs_age_minutes,
             )
         )
     else:
@@ -1109,6 +1185,7 @@ def main() -> None:
                 config=config,
                 model_dir=args.model_dir,
                 shadow_log_path=args.shadow_log or None,
+                max_observation_age_minutes=max_obs_age_minutes,
             )
         )
 

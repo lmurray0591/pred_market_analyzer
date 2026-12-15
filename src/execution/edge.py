@@ -205,6 +205,9 @@ class EdgeCalculator:
         if snapshot.is_crossed:
             return None
 
+        if self.risk_limits.require_two_sided_book and not snapshot.is_two_sided:
+            return None
+
         spread = snapshot.spread
         if spread is not None and spread > self.risk_limits.max_spread + 1e-12:
             return None

@@ -434,6 +434,15 @@ class RiskLimits(BaseModel):
         default=False,
         description="Allow EdgeCalculator to walk deeper L2 levels clearing min_net_edge.",
     )
+    require_two_sided_book: bool = Field(
+        default=False,
+        description="Reject one-sided stub books when True.",
+    )
+    max_rungs_per_event: int | None = Field(
+        default=None,
+        ge=1,
+        description="Maximum distinct rungs traded per event.",
+    )
 
     @model_validator(mode="after")
     def _validate_consistency(self) -> RiskLimits:

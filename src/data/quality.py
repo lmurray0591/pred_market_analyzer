@@ -50,9 +50,12 @@ def validate_feature_snapshot(
     snapshot: FeatureSnapshot,
     now: datetime | None = None,
     config: DataQualityConfig | None = None,
+    max_observation_age_minutes: float | None = None,
 ) -> DataQualityResult:
     """Validate live METAR freshness, physical temperature bounds, and jump sanity."""
     cfg = config or DataQualityConfig()
+    if max_observation_age_minutes is not None:
+        cfg = cfg.model_copy(update={"max_metar_age_minutes": float(max_observation_age_minutes)})
     ref_now = now or datetime.now(UTC)
     issues: list[str] = []
 

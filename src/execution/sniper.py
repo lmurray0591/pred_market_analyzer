@@ -340,8 +340,14 @@ class OpeningQuoteSniper:
         if not candidates:
             return immediate_decisions
 
-        # Prioritize highest net-edge rungs first when allocating shared event caps
-        candidates.sort(key=lambda item: item[2].net_edge, reverse=True)
+        # Prioritize highest Fractional Kelly score first when allocating shared event/rung caps
+        def _kelly_score(sig: EdgeSignal) -> float:
+            denom = 1.0 - (sig.contract_cost_usd + sig.fee_per_contract)
+            if denom <= 1e-6:
+                return sig.net_edge
+            return sig.net_edge / max(1e-6, denom)
+
+        candidates.sort(key=lambda item: _kelly_score(item[2]), reverse=True)
 
         approved_batch: list[tuple[OrderbookSnapshot, EdgeSignal, RiskCheckResult, OrderRequest]] = (
             []

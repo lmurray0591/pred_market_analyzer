@@ -10,24 +10,32 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections import defaultdict
+from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.data.daily_feeds import IEMNWSCLIClient
 from src.data.features import LiveSensorReading
 from src.data.historical import IEMHistoricalASOSClient, _floor_hour_utc
+from src.data.live_feeds import DEFAULT_HTTP_HEADERS
 from src.execution.edge import FeeModel, KalshiFeeModel
 from src.models.ensemble import edge_realized_correlation
 from src.schemas import ContractType, OrderSide, contract_resolves_yes
 
+logger = logging.getLogger(__name__)
+
+KALSHI_PUBLIC_BASE_URL = "https://api.elections.kalshi.com/trade-api/v2"
+
 
 class ShadowEvalReport(BaseModel):
-    """Summary of live shadow-audit performance against settled METAR outcomes."""
+    """Summary of live shadow-audit performance against settled Kalshi / METAR outcomes."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -46,6 +54,122 @@ class ShadowEvalReport(BaseModel):
     disagreement_corr_pearson: float | None = None
     disagreement_corr_spearman: float | None = None
     per_station: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+
+def _extract_kalshi_market_settlement(
+    market: dict[str, Any],
+    results_by_market: dict[str, bool],
+    values_by_event: dict[str, float],
+    fallback_event_id: str | None = None,
+) -> bool:
+    """Extract official Kalshi result/expiration_value; return True if market is settled."""
+    ticker = str(market.get("ticker") or "").strip()
+    ev_ticker = str(market.get("event_ticker") or fallback_event_id or "").strip().upper()
+    result_raw = str(market.get("result") or "").strip().lower()
+    status_raw = str(market.get("status") or "").strip().lower()
+    is_settled = result_raw in ("yes", "no") or status_raw in ("settled", "finalized")
+
+    if ticker and result_raw == "yes":
+        results_by_market[ticker] = True
+    elif ticker and result_raw == "no":
+        results_by_market[ticker] = False
+
+    if is_settled:
+        exp_raw = market.get("expiration_value")
+        if ev_ticker and exp_raw is not None:
+            exp_str = str(exp_raw).strip()
+            if exp_str:
+                try:
+                    values_by_event[ev_ticker] = float(exp_str)
+                except ValueError:
+                    pass
+    return is_settled
+
+
+async def fetch_kalshi_settled_outcomes(
+    market_ids_or_events: Sequence[str],
+    client: httpx.AsyncClient | None = None,
+    base_url: str = KALSHI_PUBLIC_BASE_URL,
+    timeout: float = 10.0,
+    pending_events_out: set[str] | None = None,
+) -> tuple[dict[str, bool], dict[str, float]]:
+    """Fetch official Kalshi `result` and `expiration_value` for hourly `KXTEMP*` events/markets.
+
+    When `pending_events_out` is provided, any Kalshi event returned by the API whose markets
+    are not yet settled/finalized is recorded in `pending_events_out` so callers keep it
+    pending rather than prematurely falling back to single-station ASOS.
+    """
+    unique_ids: list[str] = []
+    seen: set[str] = set()
+    for raw in market_ids_or_events:
+        cleaned = str(raw).strip()
+        key = cleaned.upper()
+        if not key or not key.startswith("KXTEMP") or key in seen:
+            continue
+        seen.add(key)
+        unique_ids.append(cleaned)
+
+    results_by_market: dict[str, bool] = {}
+    values_by_event: dict[str, float] = {}
+    if not unique_ids:
+        return results_by_market, values_by_event
+
+    base = base_url.rstrip("/")
+
+    async def _query(http_client: httpx.AsyncClient) -> None:
+        for idx, ident in enumerate(unique_ids):
+            if idx > 0 and client is None:
+                await asyncio.sleep(0.15)
+            try:
+                resp = await http_client.get(
+                    f"{base}/markets",
+                    params={"event_ticker": ident, "limit": 200},
+                )
+                markets: list[dict[str, Any]] = []
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    raw_markets = payload.get("markets") if isinstance(payload, dict) else None
+                    if isinstance(raw_markets, list):
+                        markets = [m for m in raw_markets if isinstance(m, dict)]
+
+                if not markets and ident.count("-") >= 2:
+                    resp_single = await http_client.get(f"{base}/markets/{ident}")
+                    if resp_single.status_code == 200:
+                        payload_single = resp_single.json()
+                        if isinstance(payload_single, dict):
+                            m_obj = payload_single.get("market") or payload_single
+                            if isinstance(m_obj, dict) and m_obj.get("ticker"):
+                                markets = [m_obj]
+
+                any_settled = False
+                seen_events: set[str] = set()
+                for market in markets:
+                    ev_key = str(
+                        market.get("event_ticker") or (ident if ident.count("-") < 2 else "")
+                    ).strip().upper()
+                    if ev_key:
+                        seen_events.add(ev_key)
+                    if _extract_kalshi_market_settlement(
+                        market=market,
+                        results_by_market=results_by_market,
+                        values_by_event=values_by_event,
+                        fallback_event_id=ident if ident.count("-") < 2 else None,
+                    ):
+                        any_settled = True
+
+                if pending_events_out is not None and markets and not any_settled:
+                    for ev_key in seen_events:
+                        pending_events_out.add(ev_key)
+            except Exception as exc:
+                logger.warning("Kalshi settlement fetch failed for %s: %s", ident, exc)
+
+    if client is not None:
+        await _query(client)
+    else:
+        async with httpx.AsyncClient(timeout=timeout, headers=DEFAULT_HTTP_HEADERS) as managed:
+            await _query(managed)
+
+    return results_by_market, values_by_event
 
 
 def load_shadow_records(
@@ -80,11 +204,17 @@ def evaluate_shadow_records(
     contracts_per_signal: int = 1,
     now: datetime | None = None,
     cli_highs_by_station_date: dict[str, dict[date, float]] | None = None,
+    kalshi_results_by_market: dict[str, bool] | None = None,
+    kalshi_values_by_event: dict[str, float] | None = None,
+    pending_kalshi_events: set[str] | None = None,
 ) -> ShadowEvalReport:
-    """Score shadow-audit records against settled hourly METAR or daily NWS CLI outcomes."""
+    """Score shadow-audit records against official Kalshi settlements, METARs, or NWS CLI."""
     fees = fee_model or KalshiFeeModel()
     ref_now = now or datetime.now(UTC)
     cli_map = cli_highs_by_station_date or {}
+    kalshi_results = kalshi_results_by_market or {}
+    kalshi_values = {k.strip().upper(): float(v) for k, v in (kalshi_values_by_event or {}).items()}
+    pending_kalshi = {ev.strip().upper() for ev in (pending_kalshi_events or set())}
 
     settled_events = 0
     pending_events = 0
@@ -112,10 +242,13 @@ def evaluate_shadow_records(
 
     for rec in records:
         station_id = str(rec.get("station_id", "")).upper()
+        event_id_upper = str(rec.get("event_id", "")).strip().upper()
         extra = rec.get("extra") or {}
         is_daily = isinstance(extra, dict) and extra.get("market_type") == "daily_high"
+        rungs = rec.get("rungs", [])
 
         realized_val: float | None = None
+        has_kalshi_rung_results = False
         if is_daily:
             td_raw = extra.get("target_date")
             if not station_id or not isinstance(td_raw, str):
@@ -126,43 +259,66 @@ def evaluate_shadow_records(
                 pending_events += 1
                 continue
         else:
-            target_raw = rec.get("target_time")
-            if not station_id or not isinstance(target_raw, str):
-                continue
-            target_dt = datetime.fromisoformat(target_raw.replace("Z", "+00:00"))
-            target_hour = _floor_hour_utc(target_dt)
+            scored_rungs = [r for r in rungs if r.get("model_prob") is not None]
+            has_kalshi_rung_results = bool(scored_rungs) and all(
+                str(r.get("market_id", "")) in kalshi_results for r in scored_rungs
+            )
+            kalshi_exp_val = kalshi_values.get(event_id_upper) if event_id_upper else None
 
-            if target_hour > ref_now:
+            if kalshi_exp_val is not None:
+                realized_val = kalshi_exp_val
+            elif has_kalshi_rung_results:
+                pass
+            elif event_id_upper and event_id_upper in pending_kalshi:
                 pending_events += 1
                 continue
+            else:
+                target_raw = rec.get("target_time")
+                if not station_id or not isinstance(target_raw, str):
+                    continue
+                target_dt = datetime.fromisoformat(target_raw.replace("Z", "+00:00"))
+                target_hour = _floor_hour_utc(target_dt)
 
-            obs_map = obs_by_station_hour.get(station_id, {})
-            settled_obs = obs_map.get(target_hour)
-            if settled_obs is None:
-                pending_events += 1
-                continue
-            realized_val = float(settled_obs.actual_value)
+                if target_hour > ref_now:
+                    pending_events += 1
+                    continue
+
+                obs_map = obs_by_station_hour.get(station_id, {})
+                settled_obs = obs_map.get(target_hour)
+                if settled_obs is None:
+                    pending_events += 1
+                    continue
+                realized_val = float(settled_obs.actual_value)
 
         settled_events += 1
         st = station_stats[station_id]
         st["events"] += 1
 
-        for rung in rec.get("rungs", []):
+        for rung in rungs:
             p_model = rung.get("model_prob")
             if p_model is None:
                 continue
             p_m = float(p_model)
-            ctype = ContractType(str(rung.get("contract_type", ContractType.AT_OR_ABOVE.value)))
-            thresh = float(rung["threshold"])
-            upper = rung.get("upper_threshold")
-            upper_f = float(upper) if upper is not None else None
+            market_id = str(rung.get("market_id", ""))
 
-            settled_yes = contract_resolves_yes(
-                contract_type=ctype,
-                threshold=thresh,
-                realized_value=realized_val,
-                upper_threshold=upper_f,
-            )
+            if market_id and market_id in kalshi_results:
+                settled_yes = bool(kalshi_results[market_id])
+            elif realized_val is not None:
+                ctype = ContractType(
+                    str(rung.get("contract_type", ContractType.AT_OR_ABOVE.value))
+                )
+                thresh = float(rung["threshold"])
+                upper = rung.get("upper_threshold")
+                upper_f = float(upper) if upper is not None else None
+                settled_yes = contract_resolves_yes(
+                    contract_type=ctype,
+                    threshold=thresh,
+                    realized_value=realized_val,
+                    upper_threshold=upper_f,
+                )
+            else:
+                continue
+
             y_bin = 1.0 if settled_yes else 0.0
 
             m_err = (p_m - y_bin) ** 2
@@ -247,8 +403,11 @@ async def evaluate_shadow_log_file(
     contracts_per_signal: int = 1,
     asos_client: IEMHistoricalASOSClient | None = None,
     cli_client: IEMNWSCLIClient | None = None,
+    kalshi_client: httpx.AsyncClient | None = None,
+    kalshi_results_by_market: dict[str, bool] | None = None,
+    kalshi_values_by_event: dict[str, float] | None = None,
 ) -> ShadowEvalReport:
-    """Load `log_path`, fetch settled IEM ASOS / NWS CLI outcomes, and score."""
+    """Load `log_path`, fetch official Kalshi / IEM ASOS / NWS CLI outcomes, and score."""
     records = load_shadow_records(log_path)
     if not records:
         return ShadowEvalReport(
@@ -259,16 +418,61 @@ async def evaluate_shadow_log_file(
             signals_evaluated=0,
         )
 
+    now = datetime.now(UTC)
+    kalshi_events_to_fetch: list[str] = []
+    for rec in records:
+        extra = rec.get("extra") or {}
+        if isinstance(extra, dict) and extra.get("market_type") == "daily_high":
+            continue
+        ev_id = str(rec.get("event_id", "")).strip()
+        t_raw = rec.get("target_time")
+        if ev_id.upper().startswith("KXTEMP") and isinstance(t_raw, str):
+            dt = datetime.fromisoformat(t_raw.replace("Z", "+00:00"))
+            if dt <= now:
+                kalshi_events_to_fetch.append(ev_id)
+
+    resolved_kalshi_results = dict(kalshi_results_by_market or {})
+    resolved_kalshi_values = {
+        k.strip().upper(): float(v) for k, v in (kalshi_values_by_event or {}).items()
+    }
+    pending_kalshi_events: set[str] = set()
+    if (
+        kalshi_results_by_market is None
+        and kalshi_values_by_event is None
+        and kalshi_events_to_fetch
+        and (kalshi_client is not None or asos_client is None)
+    ):
+        fetched_results, fetched_values = await fetch_kalshi_settled_outcomes(
+            kalshi_events_to_fetch,
+            client=kalshi_client,
+            pending_events_out=pending_kalshi_events,
+        )
+        resolved_kalshi_results.update(fetched_results)
+        resolved_kalshi_values.update(fetched_values)
+
     date_ranges: dict[str, tuple[datetime, datetime]] = {}
     cli_years: set[tuple[str, int]] = set()
-    now = datetime.now(UTC)
     for rec in records:
         st_id = str(rec.get("station_id", "")).upper()
+        ev_id_upper = str(rec.get("event_id", "")).strip().upper()
         extra = rec.get("extra") or {}
         if isinstance(extra, dict) and extra.get("market_type") == "daily_high":
             td_raw = extra.get("target_date")
             if st_id and isinstance(td_raw, str):
                 cli_years.add((st_id, date.fromisoformat(td_raw[:10]).year))
+            continue
+
+        # Skip ASOS fallback fetch when Kalshi settlement already covers or marks this event pending
+        rungs = rec.get("rungs", [])
+        scored_rungs = [r for r in rungs if r.get("model_prob") is not None]
+        has_kalshi_rungs = bool(scored_rungs) and all(
+            str(r.get("market_id", "")) in resolved_kalshi_results for r in scored_rungs
+        )
+        if (
+            ev_id_upper in resolved_kalshi_values
+            or has_kalshi_rungs
+            or ev_id_upper in pending_kalshi_events
+        ):
             continue
 
         t_raw = rec.get("target_time")
@@ -283,17 +487,18 @@ async def evaluate_shadow_log_file(
         else:
             date_ranges[st_id] = (min(prev[0], dt), max(prev[1], dt))
 
-    client = asos_client or IEMHistoricalASOSClient()
     obs_by_station: dict[str, dict[datetime, LiveSensorReading]] = {}
-    stations = list(date_ranges.keys())
-    for idx, st_id in enumerate(stations):
-        if idx > 0:
-            await asyncio.sleep(0.5)
-        obs_by_station[st_id] = await client.fetch_observations(
-            st_id,
-            start_date=(date_ranges[st_id][0] - timedelta(days=1)).date(),
-            end_date=(date_ranges[st_id][1] + timedelta(days=1)).date(),
-        )
+    if date_ranges:
+        client = asos_client or IEMHistoricalASOSClient()
+        stations = list(date_ranges.keys())
+        for idx, st_id in enumerate(stations):
+            if idx > 0:
+                await asyncio.sleep(0.5)
+            obs_by_station[st_id] = await client.fetch_observations(
+                st_id,
+                start_date=(date_ranges[st_id][0] - timedelta(days=1)).date(),
+                end_date=(date_ranges[st_id][1] + timedelta(days=1)).date(),
+            )
 
     cli_highs_by_station_date: dict[str, dict[date, float]] = defaultdict(dict)
     if cli_years:
@@ -312,4 +517,7 @@ async def evaluate_shadow_log_file(
         contracts_per_signal=contracts_per_signal,
         now=now,
         cli_highs_by_station_date=cli_highs_by_station_date,
+        kalshi_results_by_market=resolved_kalshi_results,
+        kalshi_values_by_event=resolved_kalshi_values,
+        pending_kalshi_events=pending_kalshi_events,
     )

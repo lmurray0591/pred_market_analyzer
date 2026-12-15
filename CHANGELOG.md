@@ -2,6 +2,14 @@
 
 All notable changes to `pred_market_analyzer` are documented in this file.
 
+## [0.2.4] - 2026-12-15
+
+### Kalshi Weather Index Alignment & Execution Guardrails
+- **Multi-station Kalshi Weather Index baskets (`src/data/live_feeds.py`, `src/data/historical.py`)**: Added official member baskets (`KNYC` 8 airports, `KLAX` 5, `KMIA` 5, `KORD` 5) with batched live 5-min ASOS + AWC METAR fetching (`>= 80%` quorum, median `observed_at`) and composite historical basket training in `HistoricalDatasetBuilder`.
+- **Official Kalshi settlement grading (`src/data/shadow_eval.py`)**: Updated `evaluate-shadow` to grade `KXTEMP*` hourly markets directly against Kalshi's official `result` and `expiration_value` (keeping unsettled Kalshi events in `pending_events` rather than falling back to single-station IEM ASOS).
+- **Two-sided quotes + single best-Kelly rung per event (`src/schemas.py`, `src/execution/edge.py`, `src/execution/risk.py`, `src/execution/sniper.py`)**: Added `RiskLimits.require_two_sided_book` (rejects one-sided stub books), `RiskLimits.max_rungs_per_event` (enforced across fills, reservations, and persisted state), and Fractional Kelly ranking in `OpeningQuoteSniper.on_orderbook_batch`.
+- **Tight `live-snipe` defaults & freshness gate (`src/data/quality.py`, `src/cli.py`)**: Added `--max-rungs-per-event` (default `1`), `--min-price`/`--max-price` (default `0.25`/`0.75`), `--require-two-sided` (default `True`), `--max-obs-age-minutes` (default `15.0`), and `--snipe-window` (default `180s` = 3 min) for `live-snipe`.
+
 ## [0.2.3] - 2026-12-14
 
 ### Live Kalshi RSA-PSS Order Execution

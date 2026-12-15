@@ -14,6 +14,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+import statistics
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 
 import httpx
@@ -59,6 +62,7 @@ class WeatherStation(BaseModel):
     longitude: float = Field(..., ge=-180.0, le=180.0)
     kalshi_hourly_series: str
     kalshi_daily_high_series: str = ""
+    index_member_stations: tuple[str, ...] = ()
 
 
 DEFAULT_STATIONS: dict[str, WeatherStation] = {
@@ -69,6 +73,7 @@ DEFAULT_STATIONS: dict[str, WeatherStation] = {
         longitude=-118.4081,
         kalshi_hourly_series="KXTEMPLAXHS",
         kalshi_daily_high_series="KXHIGHLAX",
+        index_member_stations=("KHHR", "KLAX", "KSMO", "KLGB", "KSNA"),
     ),
     "KNYC": WeatherStation(
         station_id="KNYC",
@@ -77,6 +82,7 @@ DEFAULT_STATIONS: dict[str, WeatherStation] = {
         longitude=-73.9692,
         kalshi_hourly_series="KXTEMPNYCHS",
         kalshi_daily_high_series="KXHIGHNY",
+        index_member_stations=("KLGA", "KEWR", "KTEB", "KCDW", "KHPN", "KFRG", "KSMQ", "KISP"),
     ),
     "KORD": WeatherStation(
         station_id="KORD",
@@ -85,6 +91,7 @@ DEFAULT_STATIONS: dict[str, WeatherStation] = {
         longitude=-87.9073,
         kalshi_hourly_series="KXTEMPCHIHS",
         kalshi_daily_high_series="KXHIGHCHI",
+        index_member_stations=("KMDW", "KORD", "KPWK", "KDPA", "KARR"),
     ),
     "KMIA": WeatherStation(
         station_id="KMIA",
@@ -93,6 +100,7 @@ DEFAULT_STATIONS: dict[str, WeatherStation] = {
         longitude=-80.2870,
         kalshi_hourly_series="KXTEMPMIAH",
         kalshi_daily_high_series="KXHIGHMIA",
+        index_member_stations=("KMIA", "KOPF", "KFLL", "KFXE", "KPMP"),
     ),
     "KAUS": WeatherStation(
         station_id="KAUS",
@@ -153,6 +161,64 @@ def _cloud_fraction_from_awc(clouds: list[dict[str, object]] | None) -> float:
     )
 
 
+def aggregate_basket_readings(
+    station_id: str,
+    member_stations: Sequence[str],
+    readings_by_station: Mapping[str, LiveSensorReading],
+    min_quorum_fraction: float = 0.8,
+) -> LiveSensorReading:
+    """Compute an equal-weighted Kalshi Weather Index composite reading across member stations."""
+    members = [s.strip().upper() for s in member_stations if s.strip()]
+    if not members:
+        raise ValueError(f"Empty member station basket for {station_id}")
+    min_required = max(1, math.ceil(min_quorum_fraction * len(members)))
+    normalized_map = {k.strip().upper(): v for k, v in readings_by_station.items()}
+    available = [normalized_map[m] for m in members if m in normalized_map]
+    if len(available) < min_required:
+        raise ValueError(
+            f"Insufficient Weather Index basket quorum for {station_id}: "
+            f"{len(available)}/{len(members)} stations reporting (need >= {min_required})"
+        )
+
+    avg_actual = round(sum(r.actual_value for r in available) / len(available), 2)
+
+    ts_list = [
+        (
+            r.observed_at.replace(tzinfo=UTC)
+            if r.observed_at.tzinfo is None
+            else r.observed_at.astimezone(UTC)
+        ).timestamp()
+        for r in available
+    ]
+    median_obs_at = datetime.fromtimestamp(float(statistics.median(ts_list)), tz=UTC)
+
+    # Element-wise average of recent lag values aligned from the most recent reading
+    max_lags = max((len(r.recent_values) for r in available), default=0)
+    avg_recent: list[float] = []
+    for offset in range(max_lags, 0, -1):
+        vals = [r.recent_values[-offset] for r in available if len(r.recent_values) >= offset]
+        if vals:
+            avg_recent.append(round(sum(vals) / len(vals), 2))
+
+    # Element-wise average of all numeric covariates present across reporting stations
+    cov_keys: set[str] = set()
+    for r in available:
+        cov_keys.update(r.covariates.keys())
+    avg_covs: dict[str, float] = {}
+    for key in sorted(cov_keys):
+        c_vals = [float(r.covariates[key]) for r in available if key in r.covariates]
+        if c_vals:
+            avg_covs[key] = round(sum(c_vals) / len(c_vals), 3)
+
+    return LiveSensorReading(
+        station_id=station_id.strip().upper(),
+        observed_at=median_obs_at,
+        actual_value=avg_actual,
+        recent_values=avg_recent,
+        covariates=avg_covs,
+    )
+
+
 class AviationWeatherMETARClient:
     """Async client for NOAA AviationWeather.gov public METAR JSON observations."""
 
@@ -166,9 +232,8 @@ class AviationWeatherMETARClient:
         self.base_url = base_url
         self.timeout = timeout
 
-    async def fetch_latest(self, station_id: str, hours: int = 6) -> LiveSensorReading:
-        """Fetch latest METAR reading plus recent chronological temperatures for lag features."""
-        params = {"ids": station_id.upper(), "hours": str(hours), "format": "json"}
+    async def _fetch_raw_records(self, ids_csv: str, hours: int = 6) -> list[dict[str, object]]:
+        params = {"ids": ids_csv, "hours": str(hours), "format": "json"}
         last_exc: Exception | None = None
         for attempt in range(3):
             try:
@@ -181,11 +246,9 @@ class AviationWeatherMETARClient:
                         resp = await client.get(self.base_url, params=params)
                 resp.raise_for_status()
                 records = resp.json()
-                if not isinstance(records, list) or not records:
-                    raise ValueError(
-                        f"No METAR records returned by AviationWeather for {station_id}"
-                    )
-                return self.parse_awc_records(records, station_id=station_id.upper())
+                if not isinstance(records, list):
+                    return []
+                return [r for r in records if isinstance(r, dict)]
             except (httpx.HTTPStatusError, httpx.TransportError) as exc:
                 if (
                     isinstance(exc, httpx.HTTPStatusError)
@@ -197,6 +260,60 @@ class AviationWeatherMETARClient:
                     await asyncio.sleep(0.5 * (attempt + 1))
         assert last_exc is not None
         raise last_exc
+
+    async def fetch_latest(self, station_id: str, hours: int = 6) -> LiveSensorReading:
+        """Fetch latest METAR reading plus recent chronological temperatures for lag features."""
+        records = await self._fetch_raw_records(station_id.upper(), hours=hours)
+        if not records:
+            raise ValueError(f"No METAR records returned by AviationWeather for {station_id}")
+        return self.parse_awc_records(records, station_id=station_id.upper())
+
+    async def fetch_basket_readings(
+        self,
+        station_ids: Sequence[str],
+        hours: int = 6,
+    ) -> dict[str, LiveSensorReading]:
+        """Fetch latest METAR readings for all `station_ids` in a single batched HTTP request."""
+        members = [s.strip().upper() for s in station_ids if s.strip()]
+        if not members:
+            return {}
+        records = await self._fetch_raw_records(",".join(members), hours=hours)
+        grouped: dict[str, list[dict[str, object]]] = {}
+        for rec in records:
+            icao = str(rec.get("icaoId") or rec.get("station") or "").strip().upper()
+            if icao:
+                grouped.setdefault(icao, []).append(rec)
+
+        readings: dict[str, LiveSensorReading] = {}
+        for st in members:
+            recs = grouped.get(st)
+            if not recs:
+                continue
+            try:
+                readings[st] = self.parse_awc_records(recs, station_id=st)
+            except ValueError as exc:
+                logger.debug("Skipping unparseable AWC METAR records for %s: %s", st, exc)
+        return readings
+
+    async def fetch_basket_latest(
+        self,
+        station_ids: Sequence[str],
+        hours: int = 6,
+        composite_station_id: str | None = None,
+        min_quorum_fraction: float = 0.8,
+    ) -> LiveSensorReading:
+        """Fetch and aggregate an equal-weighted Weather Index composite in one HTTP request."""
+        members = [s.strip().upper() for s in station_ids if s.strip()]
+        if not members:
+            raise ValueError("station_ids must be non-empty")
+        readings = await self.fetch_basket_readings(members, hours=hours)
+        target_id = composite_station_id.strip().upper() if composite_station_id else members[0]
+        return aggregate_basket_readings(
+            station_id=target_id,
+            member_stations=members,
+            readings_by_station=readings,
+            min_quorum_fraction=min_quorum_fraction,
+        )
 
     @classmethod
     def parse_awc_records(
@@ -578,17 +695,61 @@ class IEMNBMBulletinClient:
 
 
 class PublicNOAAWeatherFeed(DataFeed):
-    """Unified live public weather feed combining METAR + NOAA HRRR + NOAA NBM."""
+    """Unified live public weather feed combining METAR/5-min ASOS + NOAA HRRR + NOAA NBM."""
 
     def __init__(
         self,
         metar_client: AviationWeatherMETARClient | None = None,
         open_meteo_client: OpenMeteoNOAAModelClient | None = None,
         iem_nbm_client: IEMNBMBulletinClient | None = None,
+        iem_asos_client: IEMFiveMinuteASOSClient | None = None,
     ) -> None:
         self.metar_client = metar_client or AviationWeatherMETARClient()
         self.open_meteo_client = open_meteo_client or OpenMeteoNOAAModelClient()
         self.iem_nbm_client = iem_nbm_client or IEMNBMBulletinClient()
+        if iem_asos_client is not None:
+            self.iem_asos_client = iem_asos_client
+        elif self.metar_client._external_client is not None:
+            self.iem_asos_client = IEMFiveMinuteASOSClient(
+                client=self.metar_client._external_client
+            )
+        else:
+            self.iem_asos_client = IEMFiveMinuteASOSClient()
+
+    @staticmethod
+    def _merge_station_reading(
+        iem_reading: LiveSensorReading | None,
+        awc_reading: LiveSensorReading | None,
+    ) -> LiveSensorReading | None:
+        """Prefer fresher 5-min IEM reading while preserving AWC METAR lag history."""
+        if iem_reading is None:
+            return awc_reading
+        if awc_reading is None:
+            return iem_reading
+
+        iem_ts = (
+            iem_reading.observed_at.replace(tzinfo=UTC)
+            if iem_reading.observed_at.tzinfo is None
+            else iem_reading.observed_at.astimezone(UTC)
+        )
+        awc_ts = (
+            awc_reading.observed_at.replace(tzinfo=UTC)
+            if awc_reading.observed_at.tzinfo is None
+            else awc_reading.observed_at.astimezone(UTC)
+        )
+        if iem_ts >= awc_ts:
+            updates: dict[str, object] = {}
+            if not iem_reading.recent_values and awc_reading.recent_values:
+                updates["recent_values"] = list(awc_reading.recent_values)
+            if (
+                iem_reading.covariates.get("pressure_tendency_3h", 0.0) == 0.0
+                and awc_reading.covariates.get("pressure_tendency_3h", 0.0) != 0.0
+            ):
+                covs = dict(iem_reading.covariates)
+                covs["pressure_tendency_3h"] = awc_reading.covariates["pressure_tendency_3h"]
+                updates["covariates"] = covs
+            return iem_reading.model_copy(update=updates) if updates else iem_reading
+        return awc_reading
 
     async def fetch_snapshot_and_benchmark(
         self,
@@ -597,11 +758,62 @@ class PublicNOAAWeatherFeed(DataFeed):
         target_time: datetime,
         current_time: datetime | None = None,
     ) -> tuple[FeatureSnapshot, GaussianBenchmarkAdapter]:
-        """Concurrently fetch live METAR, NOAA HRRR baseline, and NOAA NBM Gaussian benchmark."""
+        """Concurrently fetch live Weather Index basket/METAR, NOAA HRRR, and NOAA NBM."""
         station = resolve_station(station_id)
         now = current_time or datetime.now(UTC)
 
-        async def _fetch_live_metar_with_fallback() -> LiveSensorReading:
+        async def _fetch_live_reading() -> LiveSensorReading:
+            if station.index_member_stations:
+                members = station.index_member_stations
+
+                async def _safe_iem() -> dict[str, LiveSensorReading]:
+                    try:
+                        return await self.iem_asos_client.fetch_basket_readings(members)
+                    except Exception as exc:
+                        logger.warning(
+                            "IEM 5-min basket fetch failed for %s (%s)",
+                            station.station_id,
+                            exc,
+                        )
+                        return {}
+
+                async def _safe_awc() -> dict[str, LiveSensorReading]:
+                    try:
+                        return await self.metar_client.fetch_basket_readings(members, hours=6)
+                    except Exception as exc:
+                        logger.warning(
+                            "AWC METAR basket fetch failed for %s (%s)",
+                            station.station_id,
+                            exc,
+                        )
+                        return {}
+
+                iem_readings, awc_readings = await asyncio.gather(_safe_iem(), _safe_awc())
+                merged: dict[str, LiveSensorReading] = {}
+                for member in members:
+                    chosen = self._merge_station_reading(
+                        iem_readings.get(member),
+                        awc_readings.get(member),
+                    )
+                    if chosen is not None:
+                        merged[member] = chosen
+
+                try:
+                    return aggregate_basket_readings(
+                        station_id=station.station_id,
+                        member_stations=members,
+                        readings_by_station=merged,
+                    )
+                except ValueError as exc:
+                    logger.warning(
+                        "Weather Index basket quorum not met for %s (%s); "
+                        "falling back to primary station reading",
+                        station.station_id,
+                        exc,
+                    )
+                    if station.station_id in merged:
+                        return merged[station.station_id]
+
             try:
                 return await self.metar_client.fetch_latest(station.station_id, hours=6)
             except Exception as exc:
@@ -610,10 +822,10 @@ class PublicNOAAWeatherFeed(DataFeed):
                     station.station_id,
                     exc,
                 )
-                return await IEMFiveMinuteASOSClient().fetch_latest(station.station_id)
+                return await self.iem_asos_client.fetch_latest(station.station_id)
 
         live_reading, (hrrr_baseline, om_nbm_temp), iem_entry = await asyncio.gather(
-            _fetch_live_metar_with_fallback(),
+            _fetch_live_reading(),
             self.open_meteo_client.fetch_hrrr_and_nbm(
                 station=station,
                 current_time=now,
@@ -708,6 +920,97 @@ class IEMFiveMinuteASOSClient:
             station_id=station_id.strip().upper(),
             recent_values=recent_values,
         )
+
+    async def fetch_basket_readings(
+        self,
+        station_ids: Sequence[str],
+    ) -> dict[str, LiveSensorReading]:
+        """Fetch latest 5-minute ASOS readings for all `station_ids` in a single HTTP request."""
+        members = [s.strip().upper() for s in station_ids if s.strip()]
+        if not members:
+            return {}
+        params = httpx.QueryParams(
+            [("station", self._iem_station_and_network(st)[0]) for st in members]
+        )
+        if self._external_client is not None:
+            resp = await self._external_client.get(self.base_url, params=params)
+        else:
+            async with httpx.AsyncClient(
+                timeout=self.timeout, headers=DEFAULT_HTTP_HEADERS
+            ) as client:
+                resp = await client.get(self.base_url, params=params)
+        resp.raise_for_status()
+        return self.parse_iem_basket_payload(resp.json(), station_ids=members)
+
+    async def fetch_basket_latest(
+        self,
+        station_ids: Sequence[str],
+        composite_station_id: str | None = None,
+        min_quorum_fraction: float = 0.8,
+    ) -> LiveSensorReading:
+        """Fetch and aggregate an equal-weighted 5-min ASOS basket composite."""
+        members = [s.strip().upper() for s in station_ids if s.strip()]
+        if not members:
+            raise ValueError("station_ids must be non-empty")
+        readings = await self.fetch_basket_readings(members)
+        target_id = composite_station_id.strip().upper() if composite_station_id else members[0]
+        return aggregate_basket_readings(
+            station_id=target_id,
+            member_stations=members,
+            readings_by_station=readings,
+            min_quorum_fraction=min_quorum_fraction,
+        )
+
+    @classmethod
+    def parse_iem_basket_payload(
+        cls,
+        payload: object,
+        station_ids: Sequence[str],
+    ) -> dict[str, LiveSensorReading]:
+        """Parse multi-station IEM `current.py` JSON, preferring the freshest reading per station."""
+        alias_to_icao: dict[str, str] = {}
+        for st in station_ids:
+            icao = st.strip().upper()
+            short, _ = cls._iem_station_and_network(icao)
+            alias_to_icao[icao] = icao
+            alias_to_icao[short] = icao
+
+        entries: list[dict[str, object]] = []
+        if isinstance(payload, list):
+            entries = [item for item in payload if isinstance(item, dict)]
+        elif isinstance(payload, dict):
+            for key in ("data", "results", "observations", "stations"):
+                raw_list = payload.get(key)
+                if isinstance(raw_list, list):
+                    entries = [item for item in raw_list if isinstance(item, dict)]
+                    break
+            if not entries and "last_ob" in payload:
+                entries = [payload]
+
+        readings: dict[str, LiveSensorReading] = {}
+        for item in entries:
+            ob = item.get("last_ob")
+            ob_dict = ob if isinstance(ob, dict) else item
+            raw_id = (
+                item.get("station")
+                or item.get("id")
+                or ob_dict.get("station")
+                or ob_dict.get("id")
+                or ob_dict.get("icao")
+            )
+            if not isinstance(raw_id, str) or not raw_id.strip():
+                continue
+            canonical = alias_to_icao.get(raw_id.strip().upper())
+            if canonical is None:
+                continue
+            try:
+                parsed = cls.parse_iem_current_payload(item, station_id=canonical)
+            except ValueError:
+                continue
+            existing = readings.get(canonical)
+            if existing is None or parsed.observed_at > existing.observed_at:
+                readings[canonical] = parsed
+        return readings
 
     @classmethod
     def parse_iem_current_payload(

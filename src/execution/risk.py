@@ -54,11 +54,15 @@ class RiskManager:
         self._event_lots: dict[str, int] = defaultdict(int)
         self._event_notional_usd: dict[str, float] = defaultdict(float)
         self._event_positions: dict[str, list[OrderFill]] = defaultdict(list)
+        self._event_rungs: dict[str, set[str]] = defaultdict(set)
 
         self._pending_reservations: dict[str, OrderFill] = {}
         self._pending_rung_lots: dict[tuple[str, str], int] = defaultdict(int)
         self._pending_event_lots: dict[str, int] = defaultdict(int)
         self._pending_event_notional_usd: dict[str, float] = defaultdict(float)
+        self._pending_event_rungs: dict[str, dict[str, int]] = defaultdict(
+            lambda: defaultdict(int)
+        )
 
         if self.state_path is not None:
             self._load_state()
@@ -239,6 +243,20 @@ class RiskManager:
                     ),
                 )
 
+        if self.limits.max_rungs_per_event is not None:
+            distinct_rungs = self.event_distinct_rungs(signal.event_id)
+            if (
+                signal.market_id not in distinct_rungs
+                and len(distinct_rungs) >= self.limits.max_rungs_per_event
+            ):
+                return RiskCheckResult(
+                    approved=False,
+                    approved_quantity=0,
+                    reason=(
+                        f"Per-event distinct rung cap reached ({self.limits.max_rungs_per_event})"
+                    ),
+                )
+
         rung_key = (signal.event_id, signal.market_id)
         remaining_rung = (
             self.limits.max_lots_per_rung
@@ -368,6 +386,7 @@ class RiskManager:
         self._pending_rung_lots[rung_key] += order.quantity
         self._pending_event_lots[order.event_id] += order.quantity
         self._pending_event_notional_usd[order.event_id] += unit_cost * order.quantity + fee_usd
+        self._pending_event_rungs[order.event_id][order.market_id] += 1
 
     def release_reservation(self, client_order_id: str) -> None:
         """Release a previously reserved in-flight order without recording a fill."""
@@ -390,6 +409,11 @@ class RiskManager:
         self._pending_event_notional_usd[pending.event_id] = max(
             0.0, self._pending_event_notional_usd[pending.event_id] - reserved_notional
         )
+        pending_rungs = self._pending_event_rungs.get(pending.event_id)
+        if pending_rungs is not None and pending.market_id in pending_rungs:
+            pending_rungs[pending.market_id] = max(0, pending_rungs[pending.market_id] - 1)
+            if pending_rungs[pending.market_id] == 0:
+                del pending_rungs[pending.market_id]
 
     def settle_reservation(self, client_order_id: str, fill: OrderFill) -> None:
         """Release an in-flight reservation and record the realized exchange fill."""
@@ -424,6 +448,7 @@ class RiskManager:
                 unit_cost * fill.filled_quantity + fill.fee_usd
             )
             self._event_positions[fill.event_id].append(fill)
+            self._event_rungs[fill.event_id].add(fill.market_id)
 
     def _save_state(self) -> None:
         if self.state_path is None:
@@ -461,7 +486,16 @@ class RiskManager:
         )
         self._event_notional_usd[fill.event_id] += unit_cost * fill.filled_quantity + fill.fee_usd
         self._event_positions[fill.event_id].append(fill)
+        self._event_rungs[fill.event_id].add(fill.market_id)
         self._save_state()
+
+    def event_distinct_rungs(self, event_id: str) -> set[str]:
+        """Return distinct market_ids currently filled or reserved for `event_id`."""
+        rungs = set(self._event_rungs.get(event_id, set()))
+        for market_id, count in self._pending_event_rungs.get(event_id, {}).items():
+            if count > 0:
+                rungs.add(market_id)
+        return rungs
 
     def rung_exposure_lots(self, event_id: str, market_id: str) -> int:
         return self._rung_lots[(event_id, market_id)]

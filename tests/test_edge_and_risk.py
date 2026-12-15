@@ -192,14 +192,15 @@ async def test_kalshi_and_polymarket_stub_payloads_and_dry_run_default() -> None
         model_prob=0.60,
     )
     payload_yes = KalshiAdapter.build_kalshi_order_payload(buy_order)
-    assert payload_yes["side"] == "yes"
-    assert payload_yes["yes_price"] == 44
+    assert payload_yes["side"] == "bid"
+    assert payload_yes["price"] == "0.4400"
+    assert payload_yes["count"] == "25.00"
     assert payload_yes["time_in_force"] == "immediate_or_cancel"
 
     short_order = buy_order.model_copy(update={"side": OrderSide.SELL_YES, "limit_price": 0.56})
     payload_no = KalshiAdapter.build_kalshi_order_payload(short_order)
-    assert payload_no["side"] == "no"
-    assert payload_no["no_price"] == 44  # 100 - 56
+    assert payload_no["side"] == "ask"
+    assert payload_no["price"] == "0.5600"
 
     # Kalshi NO bids map to YES asks at (100 - p_no) / 100
     snap = KalshiAdapter.parse_kalshi_orderbook_message(

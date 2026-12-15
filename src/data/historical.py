@@ -9,6 +9,9 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+import logging
+import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 
@@ -26,8 +29,11 @@ from src.data.live_feeds import (
     DEFAULT_HTTP_HEADERS,
     WeatherStation,
     _parse_iso_utc,
+    aggregate_basket_readings,
     resolve_station,
 )
+
+logger = logging.getLogger(__name__)
 
 IEM_ASOS_ARCHIVE_URL = "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py"
 OPEN_METEO_HISTORICAL_FORECAST_URL = "https://historical-forecast-api.open-meteo.com/v1/forecast"
@@ -396,11 +402,71 @@ class HistoricalDatasetBuilder:
         forecast_client: OpenMeteoHistoricalForecastClient | None = None,
         default_nbm_std: float = 1.6,
         strict_settlement_window_minutes: float = 15.0,
+        station_pace_seconds: float = 0.3,
+        min_basket_quorum_fraction: float = 0.8,
     ) -> None:
         self.asos_client = asos_client or IEMHistoricalASOSClient()
         self.forecast_client = forecast_client or OpenMeteoHistoricalForecastClient()
         self.default_nbm_std = float(default_nbm_std)
         self.strict_settlement_window_minutes = float(strict_settlement_window_minutes)
+        self.station_pace_seconds = max(0.0, float(station_pace_seconds))
+        self.min_basket_quorum_fraction = float(min_basket_quorum_fraction)
+
+    @staticmethod
+    def aggregate_hourly_basket(
+        station_id: str,
+        member_stations: Sequence[str],
+        obs_by_member: Mapping[str, dict[datetime, LiveSensorReading]],
+        min_quorum_fraction: float = 0.8,
+    ) -> dict[datetime, LiveSensorReading]:
+        """Build an equal-weighted composite hourly series requiring >= 80% basket quorum."""
+        members = [s.strip().upper() for s in member_stations if s.strip()]
+        if not members:
+            return {}
+        min_required = max(1, math.ceil(min_quorum_fraction * len(members)))
+        normalized_obs = {k.strip().upper(): v for k, v in obs_by_member.items()}
+
+        all_hours: set[datetime] = set()
+        for member in members:
+            all_hours.update(normalized_obs.get(member, {}).keys())
+
+        raw_composite: dict[datetime, LiveSensorReading] = {}
+        for hr in sorted(all_hours):
+            present = {
+                member: normalized_obs[member][hr]
+                for member in members
+                if member in normalized_obs and hr in normalized_obs[member]
+            }
+            if len(present) < min_required:
+                continue
+            raw_composite[hr] = aggregate_basket_readings(
+                station_id=station_id,
+                member_stations=members,
+                readings_by_station=present,
+                min_quorum_fraction=min_quorum_fraction,
+            )
+
+        # Backfill composite lag temperatures and 3-hour pressure tendency
+        enriched: dict[datetime, LiveSensorReading] = {}
+        for hr in sorted(raw_composite.keys()):
+            rec = raw_composite[hr]
+            lags: list[float] = []
+            for offset in (3, 2, 1):
+                prior = raw_composite.get(hr - timedelta(hours=offset))
+                if prior is not None:
+                    lags.append(prior.actual_value)
+
+            covs = dict(rec.covariates)
+            prior_3h = raw_composite.get(hr - timedelta(hours=3))
+            if prior_3h is not None:
+                p_now = covs.get("pressure_hpa")
+                p_prev = prior_3h.covariates.get("pressure_hpa")
+                if p_now is not None and p_prev is not None:
+                    covs["pressure_tendency_3h"] = round(p_now - p_prev, 2)
+
+            enriched[hr] = rec.model_copy(update={"recent_values": lags, "covariates": covs})
+
+        return enriched
 
     async def build(
         self,
@@ -410,8 +476,37 @@ class HistoricalDatasetBuilder:
     ) -> HistoricalWeatherDataset:
         """Fetch and align hourly training examples for a station over [start_date, end_date]."""
         station = resolve_station(station_or_series)
+
+        async def _fetch_obs() -> dict[datetime, LiveSensorReading]:
+            if station.index_member_stations:
+                obs_by_member: dict[str, dict[datetime, LiveSensorReading]] = {}
+                for idx, member in enumerate(station.index_member_stations):
+                    if idx > 0 and self.station_pace_seconds > 0.0:
+                        await asyncio.sleep(self.station_pace_seconds)
+                    try:
+                        obs_by_member[member] = await self.asos_client.fetch_observations(
+                            member, start_date, end_date
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Historical IEM ASOS fetch failed for basket member %s (%s): %s",
+                            member,
+                            station.station_id,
+                            exc,
+                        )
+                        obs_by_member[member] = {}
+                return self.aggregate_hourly_basket(
+                    station_id=station.station_id,
+                    member_stations=station.index_member_stations,
+                    obs_by_member=obs_by_member,
+                    min_quorum_fraction=self.min_basket_quorum_fraction,
+                )
+            return await self.asos_client.fetch_observations(
+                station.station_id, start_date, end_date
+            )
+
         obs_by_hour, (hrrr_by_hour, nbm_by_hour) = await asyncio.gather(
-            self.asos_client.fetch_observations(station.station_id, start_date, end_date),
+            _fetch_obs(),
             self.forecast_client.fetch_hourly_forecasts(station, start_date, end_date),
         )
         return self.align(
