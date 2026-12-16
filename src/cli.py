@@ -603,6 +603,7 @@ async def _run_kalshi_hourly_session(
             )
 
         event_id = explicit_event_id.strip().upper()
+        rungs = []
         if not event_id:
             open_events = await adapter.fetch_open_events_for_series(station.kalshi_hourly_series)
             if not open_events:
@@ -610,11 +611,26 @@ async def _run_kalshi_hourly_session(
                     f"No open Kalshi hourly ladder events found for series "
                     f"'{station.kalshi_hourly_series}'."
                 )
-            event_id = open_events[0]
-
-        rungs = await adapter.fetch_event_rungs(event_id)
-        if not rungs:
-            raise RuntimeError(f"No open threshold rungs found for Kalshi event '{event_id}'.")
+            now_utc = datetime.now(UTC)
+            for candidate_event in open_events:
+                candidate_rungs = await adapter.fetch_event_rungs(candidate_event)
+                if not candidate_rungs:
+                    continue
+                close_t = candidate_rungs[0].close_time
+                if close_t is not None and close_t <= now_utc + timedelta(seconds=30):
+                    continue
+                event_id = candidate_event
+                rungs = candidate_rungs
+                break
+            if not event_id or not rungs:
+                raise RuntimeError(
+                    f"No active future threshold rungs found for Kalshi series "
+                    f"'{station.kalshi_hourly_series}' (checked {open_events})."
+                )
+        else:
+            rungs = await adapter.fetch_event_rungs(event_id)
+            if not rungs:
+                raise RuntimeError(f"No open threshold rungs found for Kalshi event '{event_id}'.")
 
         open_time = rungs[0].open_time or datetime.now(UTC)
         target_time = rungs[0].close_time or (open_time + timedelta(hours=1))
