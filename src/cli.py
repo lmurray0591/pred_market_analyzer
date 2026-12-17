@@ -939,6 +939,8 @@ async def run_daily_dry_run(
         raise PermissionError("daily-dry-run command is restricted to DRY-RUN paper trading mode")
 
     station = resolve_station(series_or_station)
+    if station.daily_cli_station_id:
+        station = resolve_station(station.daily_cli_station_id)
     daily_series = station.kalshi_daily_high_series or station.kalshi_hourly_series
     adapter = KalshiAdapter(
         dry_run=True,
@@ -966,7 +968,15 @@ async def run_daily_dry_run(
 
         open_time = rungs[0].open_time or datetime.now(UTC)
         close_time = rungs[0].close_time or (open_time + timedelta(hours=12))
-        target_date = close_time.date()
+        import re as _re
+
+        m_date = _re.search(r"-(\d{2})([A-Z]{3})(\d{2})$", event_id)
+        if m_date:
+            target_date = datetime.strptime(
+                f"{m_date.group(1)}{m_date.group(2)}{m_date.group(3)}", "%y%b%d"
+            ).date()
+        else:
+            target_date = (close_time - timedelta(hours=8)).date()
 
         try:
             metar = await AviationWeatherMETARClient().fetch_latest(station.station_id, hours=12)
@@ -978,7 +988,14 @@ async def run_daily_dry_run(
             target_date=target_date,
             target_type=DailyTargetType.DAILY_HIGH,
         )
-        obs_max_so_far = max([metar.actual_value, *metar.recent_values])
+        day_start_utc = close_time - timedelta(hours=24)
+        today_vals: list[float] = []
+        if metar.observed_at >= day_start_utc:
+            today_vals.append(metar.actual_value)
+        for lag_idx, lag_val in enumerate(metar.recent_values, start=1):
+            if metar.observed_at - timedelta(hours=lag_idx) >= day_start_utc:
+                today_vals.append(lag_val)
+        obs_max_so_far = max(today_vals) if today_vals else metar.actual_value
         daily_snap = OpenMeteoMultiModelDailyClient.to_daily_snapshot(
             event_id=event_id,
             station=station,
@@ -1024,13 +1041,9 @@ async def run_daily_dry_run(
         )
         edge_calc = EdgeCalculator(fee_model=adapter.fee_model, risk_limits=config.risk_limits)
         daily_books: list[OrderbookSnapshot] = []
-        daily_signals = []
+        raw_signals = []
+        rung_rows: list[tuple[str, str, str, str, float | None, str]] = []
 
-        print(
-            "\nContract       | Ticker                         |  Bid (Sz)  |  Ask (Sz)  | "
-            "Model  | Signal"
-        )
-        print("-" * 96)
         for rung, snap in zip(rungs, initial_snaps, strict=True):
             snap_c = snap.model_copy(
                 update={
@@ -1063,14 +1076,28 @@ async def run_daily_dry_run(
             )
             sig = edge_calc.evaluate_rung(snap_c, p_mod) if p_mod is not None else None
             if sig is not None:
-                daily_signals.append(sig)
+                raw_signals.append(sig)
+            rung_rows.append((lbl, rung.market_id, bid_str, ask_str, p_mod, rung.market_id))
+
+        max_rungs = config.risk_limits.max_rungs_per_event
+        raw_signals.sort(key=lambda s: s.net_edge, reverse=True)
+        daily_signals = raw_signals[: max(1, max_rungs)] if max_rungs is not None else raw_signals
+        selected_by_mkt = {s.market_id: s for s in daily_signals}
+
+        print(
+            "\nContract       | Ticker                         |  Bid (Sz)  |  Ask (Sz)  | "
+            "Model  | Signal"
+        )
+        print("-" * 96)
+        for lbl, mkt_id, bid_str, ask_str, p_mod, _ in rung_rows:
+            sig = selected_by_mkt.get(mkt_id)
             sig_str = (
                 f"{sig.side.value.upper()} +{sig.net_edge:.1%} @ {sig.executable_price:.2f}"
                 if sig is not None
                 else "-"
             )
             print(
-                f"{lbl:<14s} | {rung.market_id:<30s} | {bid_str} | {ask_str} | "
+                f"{lbl:<14s} | {mkt_id:<30s} | {bid_str} | {ask_str} | "
                 f"{_format_prob(p_mod)} | {sig_str}"
             )
 

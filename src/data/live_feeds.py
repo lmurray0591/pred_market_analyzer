@@ -42,6 +42,7 @@ IEM_STATION_NETWORKS: dict[str, str] = {
     "KLAX": "CA_ASOS",
     "KNYC": "NY_ASOS",
     "KORD": "IL_ASOS",
+    "KMDW": "IL_ASOS",
     "KMIA": "FL_ASOS",
     "KAUS": "TX_ASOS",
     "KDCA": "VA_ASOS",
@@ -62,6 +63,7 @@ class WeatherStation(BaseModel):
     longitude: float = Field(..., ge=-180.0, le=180.0)
     kalshi_hourly_series: str
     kalshi_daily_high_series: str = ""
+    daily_cli_station_id: str | None = None
     index_member_stations: tuple[str, ...] = ()
 
 
@@ -89,6 +91,16 @@ DEFAULT_STATIONS: dict[str, WeatherStation] = {
         name="Chicago Metro Area (O'Hare)",
         latitude=41.9742,
         longitude=-87.9073,
+        kalshi_hourly_series="KXTEMPCHIHS",
+        kalshi_daily_high_series="KXHIGHCHI",
+        daily_cli_station_id="KMDW",
+        index_member_stations=("KMDW", "KORD", "KPWK", "KDPA", "KARR"),
+    ),
+    "KMDW": WeatherStation(
+        station_id="KMDW",
+        name="Chicago Midway (MDW)",
+        latitude=41.7868,
+        longitude=-87.7522,
         kalshi_hourly_series="KXTEMPCHIHS",
         kalshi_daily_high_series="KXHIGHCHI",
         index_member_stations=("KMDW", "KORD", "KPWK", "KDPA", "KARR"),

@@ -93,18 +93,18 @@ async def fetch_kalshi_settled_outcomes(
     timeout: float = 10.0,
     pending_events_out: set[str] | None = None,
 ) -> tuple[dict[str, bool], dict[str, float]]:
-    """Fetch official Kalshi `result` and `expiration_value` for hourly `KXTEMP*` events/markets.
+    """Fetch official Kalshi `result` and `expiration_value` for `KXTEMP*`/`KXHIGH*`/`KXLOW*` events.
 
     When `pending_events_out` is provided, any Kalshi event returned by the API whose markets
     are not yet settled/finalized is recorded in `pending_events_out` so callers keep it
-    pending rather than prematurely falling back to single-station ASOS.
+    pending rather than prematurely falling back to single-station ASOS or NWS CLI.
     """
     unique_ids: list[str] = []
     seen: set[str] = set()
     for raw in market_ids_or_events:
         cleaned = str(raw).strip()
         key = cleaned.upper()
-        if not key or not key.startswith("KXTEMP") or key in seen:
+        if not key or not key.startswith(("KXTEMP", "KXHIGH", "KXLOW")) or key in seen:
             continue
         seen.add(key)
         unique_ids.append(cleaned)
@@ -250,14 +250,27 @@ def evaluate_shadow_records(
         realized_val: float | None = None
         has_kalshi_rung_results = False
         if is_daily:
-            td_raw = extra.get("target_date")
-            if not station_id or not isinstance(td_raw, str):
-                continue
-            td = date.fromisoformat(td_raw[:10])
-            realized_val = cli_map.get(station_id, {}).get(td)
-            if realized_val is None:
+            scored_rungs = [r for r in rungs if r.get("model_prob") is not None]
+            has_kalshi_rung_results = bool(scored_rungs) and all(
+                str(r.get("market_id", "")) in kalshi_results for r in scored_rungs
+            )
+            kalshi_exp_val = kalshi_values.get(event_id_upper) if event_id_upper else None
+            if kalshi_exp_val is not None:
+                realized_val = kalshi_exp_val
+            elif has_kalshi_rung_results:
+                pass
+            elif event_id_upper and event_id_upper in pending_kalshi:
                 pending_events += 1
                 continue
+            else:
+                td_raw = extra.get("target_date")
+                if not station_id or not isinstance(td_raw, str):
+                    continue
+                td = date.fromisoformat(td_raw[:10])
+                realized_val = cli_map.get(station_id, {}).get(td)
+                if realized_val is None:
+                    pending_events += 1
+                    continue
         else:
             scored_rungs = [r for r in rungs if r.get("model_prob") is not None]
             has_kalshi_rung_results = bool(scored_rungs) and all(
@@ -421,12 +434,16 @@ async def evaluate_shadow_log_file(
     now = datetime.now(UTC)
     kalshi_events_to_fetch: list[str] = []
     for rec in records:
-        extra = rec.get("extra") or {}
-        if isinstance(extra, dict) and extra.get("market_type") == "daily_high":
-            continue
         ev_id = str(rec.get("event_id", "")).strip()
+        ev_upper = ev_id.upper()
+        extra = rec.get("extra") or {}
+        is_daily = isinstance(extra, dict) and extra.get("market_type") == "daily_high"
+        if is_daily:
+            if ev_upper.startswith(("KXHIGH", "KXLOW")):
+                kalshi_events_to_fetch.append(ev_id)
+            continue
         t_raw = rec.get("target_time")
-        if ev_id.upper().startswith("KXTEMP") and isinstance(t_raw, str):
+        if ev_upper.startswith("KXTEMP") and isinstance(t_raw, str):
             dt = datetime.fromisoformat(t_raw.replace("Z", "+00:00"))
             if dt <= now:
                 kalshi_events_to_fetch.append(ev_id)
@@ -440,7 +457,7 @@ async def evaluate_shadow_log_file(
         kalshi_results_by_market is None
         and kalshi_values_by_event is None
         and kalshi_events_to_fetch
-        and (kalshi_client is not None or asos_client is None)
+        and (kalshi_client is not None or (asos_client is None and cli_client is None))
     ):
         fetched_results, fetched_values = await fetch_kalshi_settled_outcomes(
             kalshi_events_to_fetch,
@@ -456,13 +473,8 @@ async def evaluate_shadow_log_file(
         st_id = str(rec.get("station_id", "")).upper()
         ev_id_upper = str(rec.get("event_id", "")).strip().upper()
         extra = rec.get("extra") or {}
-        if isinstance(extra, dict) and extra.get("market_type") == "daily_high":
-            td_raw = extra.get("target_date")
-            if st_id and isinstance(td_raw, str):
-                cli_years.add((st_id, date.fromisoformat(td_raw[:10]).year))
-            continue
 
-        # Skip ASOS fallback fetch when Kalshi settlement already covers or marks this event pending
+        # Skip ASOS/CLI fallback fetch when Kalshi settlement already covers or marks this event pending
         rungs = rec.get("rungs", [])
         scored_rungs = [r for r in rungs if r.get("model_prob") is not None]
         has_kalshi_rungs = bool(scored_rungs) and all(
@@ -473,6 +485,12 @@ async def evaluate_shadow_log_file(
             or has_kalshi_rungs
             or ev_id_upper in pending_kalshi_events
         ):
+            continue
+
+        if isinstance(extra, dict) and extra.get("market_type") == "daily_high":
+            td_raw = extra.get("target_date")
+            if st_id and isinstance(td_raw, str):
+                cli_years.add((st_id, date.fromisoformat(td_raw[:10]).year))
             continue
 
         t_raw = rec.get("target_time")
