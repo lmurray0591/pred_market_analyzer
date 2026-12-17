@@ -267,3 +267,119 @@ class OpenMeteoMultiModelDailyClient:
             cli_peak_bias_f=bias_mag,
             covariates=dict(covariates or {}),
         )
+
+
+class HistoricalDailyDataset(BaseModel):
+    """Aligned historical daily snapshots and realized NWS CLI highs for training."""
+
+    model_config = ConfigDict(frozen=True)
+
+    station_id: str
+    start_date: date
+    end_date: date
+    snapshots: list[DailyFeatureSnapshot]
+    realized_cli_highs: list[float]
+    empirical_cli_bias_f: float
+    empirical_residual_std_f: float
+
+
+async def fetch_historical_daily_dataset(
+    station_or_series: str,
+    start_date: date,
+    end_date: date,
+    cli_client: IEMNWSCLIClient | None = None,
+    http_client: httpx.AsyncClient | None = None,
+) -> HistoricalDailyDataset:
+    """Fetch NWS CLI daily highs + Open-Meteo archive daily highs for training."""
+    station = resolve_station(station_or_series)
+    if station.daily_cli_station_id:
+        station = resolve_station(station.daily_cli_station_id)
+
+    nws_cli = cli_client or IEMNWSCLIClient()
+    cli_by_date: dict[date, float] = {}
+    for yr in range(start_date.year, end_date.year + 1):
+        recs = await nws_cli.fetch_year(station.station_id, yr)
+        for rec in recs:
+            if rec.high_f is not None and start_date <= rec.trade_date <= end_date:
+                cli_by_date[rec.trade_date] = rec.high_f
+
+    archive_url = "https://archive-api.open-meteo.com/v1/archive"
+    params = {
+        "latitude": f"{station.latitude:.4f}",
+        "longitude": f"{station.longitude:.4f}",
+        "start_date": start_date.isoformat(),
+        "end_date": end_date.isoformat(),
+        "daily": "temperature_2m_max,temperature_2m_min",
+        "temperature_unit": "fahrenheit",
+        "timezone": "auto",
+    }
+    if http_client is not None:
+        resp = await http_client.get(archive_url, params=params)
+    else:
+        async with httpx.AsyncClient(timeout=30.0, headers=DEFAULT_HTTP_HEADERS) as client:
+            resp = await client.get(archive_url, params=params)
+    resp.raise_for_status()
+    payload = resp.json()
+    daily = payload.get("daily") if isinstance(payload, dict) else None
+    if not isinstance(daily, dict):
+        raise ValueError("Open-Meteo archive payload missing 'daily' object")
+
+    dates_raw = daily.get("time") or []
+    tmax_raw = daily.get("temperature_2m_max") or []
+    tmin_raw = daily.get("temperature_2m_min") or []
+
+    snapshots: list[DailyFeatureSnapshot] = []
+    realized: list[float] = []
+    diffs: list[float] = []
+
+    for i, d_str in enumerate(dates_raw):
+        if i >= len(tmax_raw) or tmax_raw[i] is None:
+            continue
+        td = date.fromisoformat(str(d_str)[:10])
+        cli_high = cli_by_date.get(td)
+        if cli_high is None:
+            continue
+        tmax_f = float(tmax_raw[i])
+        tmin_f = (
+            float(tmin_raw[i]) if i < len(tmin_raw) and tmin_raw[i] is not None else tmax_f - 10.0
+        )
+        diffs.append(cli_high - tmax_f)
+        snapshots.append(
+            DailyFeatureSnapshot(
+                event_id=f"{station.kalshi_daily_high_series or station.station_id}-{td.isoformat()}",
+                station_id=station.station_id,
+                trade_date=td,
+                as_of=datetime(td.year, td.month, td.day, 12, 0, tzinfo=UTC),
+                target_type=DailyTargetType.DAILY_HIGH,
+                latitude=station.latitude,
+                longitude=station.longitude,
+                baseline_daily_forecast=tmax_f,
+                hrrr_daily_forecast=tmax_f,
+                nbm_daily_forecast=tmax_f,
+                nbm_daily_std=2.2,
+                ecmwf_daily_forecast=tmax_f,
+                gfs_daily_forecast=tmax_f,
+                current_temp=tmin_f,
+                observed_extreme_so_far=tmin_f,
+                hours_remaining_in_day=12.0,
+                cli_peak_bias_f=0.7,
+            )
+        )
+        realized.append(cli_high)
+
+    if len(snapshots) < 30:
+        raise RuntimeError(
+            f"Insufficient aligned daily records for {station.station_id}: {len(snapshots)} < 30"
+        )
+
+    emp_bias = float(np.mean(diffs))
+    emp_std = max(0.8, float(np.std(np.array(diffs) - emp_bias)))
+    return HistoricalDailyDataset(
+        station_id=station.station_id,
+        start_date=start_date,
+        end_date=end_date,
+        snapshots=snapshots,
+        realized_cli_highs=realized,
+        empirical_cli_bias_f=round(emp_bias, 3),
+        empirical_residual_std_f=round(emp_std, 3),
+    )

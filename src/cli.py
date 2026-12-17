@@ -77,6 +77,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "live-snipe",
             "daily-dry-run",
             "train-station",
+            "train-daily",
             "evaluate-shadow",
         ],
         default="backtest",
@@ -1005,26 +1006,53 @@ async def run_daily_dry_run(
             hours_remaining_in_day=max(0.0, (close_time - datetime.now(UTC)).total_seconds() / 3600.0),
         )
 
-        # CLI-bias-adjusted multi-model consensus normal + intraday T_max truncation
-        ref_val = float(round(daily_snap.baseline_daily_forecast))
-        adj_mean = daily_snap.baseline_daily_forecast + daily_snap.cli_peak_bias_f
-        raw_dist = GaussianBenchmarkAdapter(
-            mean=adj_mean,
-            std=daily_snap.nbm_daily_std,
-            continuity_correction=0.5,
-            source_name="daily_multimodel_cli",
-        ).to_distribution(
-            event_id=event_id,
-            reference_value=ref_val,
-            deltas=list(DEFAULT_DAILY_DELTAS),
-        )
-        blended_dist = apply_intraday_extreme_truncation(
-            raw_dist,
-            observed_extreme=obs_max_so_far,
-            target_type=DailyTargetType.DAILY_HIGH,
-        )
+        daily_model_dir = Path("models") / f"{station.station_id}_daily"
+        daily_pkl = daily_model_dir / "daily_pipeline.pkl"
+        daily_meta_path = daily_model_dir / "metadata.json"
+        if daily_pkl.exists():
+            import pickle
 
-        print(f"=== Live Daily High Dry-Run (HRRR+NBM+ECMWF+GFS + CLI Bias + T_max Truncation) ===")
+            with daily_pkl.open("rb") as f:
+                daily_pipeline = pickle.load(f)
+            emp_bias = daily_snap.cli_peak_bias_f
+            emp_std = daily_snap.nbm_daily_std
+            if daily_meta_path.exists():
+                import json as _json
+
+                meta = _json.loads(daily_meta_path.read_text(encoding="utf-8"))
+                emp_bias = float(meta.get("empirical_cli_bias_f", emp_bias))
+                emp_std = float(meta.get("empirical_residual_std_f", emp_std))
+            daily_snap = daily_snap.model_copy(
+                update={
+                    "cli_peak_bias_f": abs(emp_bias),
+                    "nbm_daily_std": max(emp_std, daily_snap.nbm_daily_std),
+                }
+            )
+            blended_dist = daily_pipeline.predict_distribution(daily_snap, apply_truncation=True)
+            adj_mean = daily_snap.baseline_daily_forecast + emp_bias
+            model_tag = f"TRAINED DAILY ({daily_model_dir})"
+        else:
+            # CLI-bias-adjusted multi-model consensus normal + intraday T_max truncation
+            ref_val = float(round(daily_snap.baseline_daily_forecast))
+            adj_mean = daily_snap.baseline_daily_forecast + daily_snap.cli_peak_bias_f
+            raw_dist = GaussianBenchmarkAdapter(
+                mean=adj_mean,
+                std=daily_snap.nbm_daily_std,
+                continuity_correction=0.5,
+                source_name="daily_multimodel_cli",
+            ).to_distribution(
+                event_id=event_id,
+                reference_value=ref_val,
+                deltas=list(DEFAULT_DAILY_DELTAS),
+            )
+            blended_dist = apply_intraday_extreme_truncation(
+                raw_dist,
+                observed_extreme=obs_max_so_far,
+                target_type=DailyTargetType.DAILY_HIGH,
+            )
+            model_tag = "HRRR+NBM+ECMWF+GFS + CLI Bias + T_max Truncation"
+
+        print(f"=== Live Daily High Dry-Run ({model_tag}) ===")
         print(f"Station : {station.station_id} ({station.name}) | Series: {daily_series}")
         print(f"Event   : {event_id} | Target Date: {target_date}")
         print(
@@ -1135,6 +1163,64 @@ async def run_daily_dry_run(
         await adapter.disconnect()
 
 
+async def run_train_daily(
+    series_or_station: str,
+    model_dir: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> None:
+    """Train a per-station DailyWeatherForecastPipeline on NWS CLI + Open-Meteo archive."""
+    import json as _json
+    import pickle
+    from datetime import date as _date
+
+    from src.data.daily_feeds import fetch_historical_daily_dataset
+    from src.models.daily import DailyWeatherForecastPipeline, NWSCLIBiasAdjuster
+
+    station = resolve_station(series_or_station)
+    if station.daily_cli_station_id:
+        station = resolve_station(station.daily_cli_station_id)
+
+    end_d = _date.fromisoformat(end_date) if end_date else datetime.now(UTC).date() - timedelta(days=1)
+    start_d = _date.fromisoformat(start_date) if start_date else _date(2024, 1, 1)
+
+    dataset = await fetch_historical_daily_dataset(
+        station.station_id,
+        start_date=start_d,
+        end_date=end_d,
+    )
+    adjuster = NWSCLIBiasAdjuster(default_high_bias_f=dataset.empirical_cli_bias_f)
+    pipeline = DailyWeatherForecastPipeline(cli_bias_adjuster=adjuster)
+    pipeline.fit(
+        dataset.snapshots,
+        np.asarray(dataset.realized_cli_highs, dtype=np.float64),
+        fit_ensemble_weights=True,
+    )
+
+    out_dir = Path(model_dir) if model_dir else Path("models") / f"{station.station_id}_daily"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with (out_dir / "daily_pipeline.pkl").open("wb") as f:
+        pickle.dump(pipeline, f)
+
+    meta = {
+        "station_id": station.station_id,
+        "start_date": start_d.isoformat(),
+        "end_date": end_d.isoformat(),
+        "n_days": len(dataset.snapshots),
+        "empirical_cli_bias_f": dataset.empirical_cli_bias_f,
+        "empirical_residual_std_f": dataset.empirical_residual_std_f,
+        "ensemble_weights": pipeline.ensemble.weights,
+        "trained_at": datetime.now(UTC).isoformat(),
+    }
+    (out_dir / "metadata.json").write_text(_json.dumps(meta, indent=2), encoding="utf-8")
+
+    print(f"=== Trained Per-Station Daily Model: {station.station_id} ===")
+    print(f"Source      : IEM NWS CLI + Open-Meteo archive ({start_d} to {end_d}, {len(dataset.snapshots)} days)")
+    print(f"Saved to    : {out_dir}")
+    print(f"CLI Bias    : {dataset.empirical_cli_bias_f:+.3f}°F | Residual Std: {dataset.empirical_residual_std_f:.3f}°F")
+    print(f"Weights     : {pipeline.ensemble.weights}")
+
+
 def main() -> None:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
@@ -1177,6 +1263,15 @@ def main() -> None:
                 use_synthetic=args.synthetic,
                 n_synthetic_events=args.events,
                 recency_half_life_days=args.recency_half_life_days,
+            )
+        )
+    elif args.command == "train-daily":
+        asyncio.run(
+            run_train_daily(
+                series_or_station=args.series,
+                model_dir=args.model_dir,
+                start_date=args.start_date,
+                end_date=args.end_date,
             )
         )
     elif args.command == "evaluate-shadow":
