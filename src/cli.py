@@ -1184,11 +1184,13 @@ async def run_train_daily(
     end_d = _date.fromisoformat(end_date) if end_date else datetime.now(UTC).date() - timedelta(days=1)
     start_d = _date.fromisoformat(start_date) if start_date else _date(2024, 1, 1)
 
+    print(f"[{station.station_id}] Fetching NWS CLI + Open-Meteo archive ({start_d} to {end_d})...", flush=True)
     dataset = await fetch_historical_daily_dataset(
         station.station_id,
         start_date=start_d,
         end_date=end_d,
     )
+    print(f"[{station.station_id}] Loaded {len(dataset.snapshots)} days. Fitting DailyWeatherForecastPipeline...", flush=True)
     adjuster = NWSCLIBiasAdjuster(default_high_bias_f=dataset.empirical_cli_bias_f)
     pipeline = DailyWeatherForecastPipeline(cli_bias_adjuster=adjuster)
     pipeline.fit(
