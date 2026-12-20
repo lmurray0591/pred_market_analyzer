@@ -934,6 +934,7 @@ async def run_daily_dry_run(
     poll_interval: float,
     config: SniperConfig,
     shadow_log_path: str | Path | None = "logs/shadow_daily.jsonl",
+    model_dir: str | Path = "models",
 ) -> None:
     """Run OpeningQuoteSniper in DRY-RUN on live Kalshi daily high bracket/threshold markets."""
     if not config.is_dry_run:
@@ -1006,7 +1007,7 @@ async def run_daily_dry_run(
             hours_remaining_in_day=max(0.0, (close_time - datetime.now(UTC)).total_seconds() / 3600.0),
         )
 
-        daily_model_dir = Path("models") / f"{station.station_id}_daily"
+        daily_model_dir = Path(model_dir) / f"{station.station_id}_daily"
         daily_pkl = daily_model_dir / "daily_pipeline.pkl"
         daily_meta_path = daily_model_dir / "metadata.json"
         if daily_pkl.exists():
@@ -1176,6 +1177,7 @@ async def run_train_daily(
 
     from src.data.daily_feeds import fetch_historical_daily_dataset
     from src.models.daily import DailyWeatherForecastPipeline, NWSCLIBiasAdjuster
+    from src.models.ensemble import brier_score, crps_discrete
 
     station = resolve_station(series_or_station)
     if station.daily_cli_station_id:
@@ -1184,42 +1186,131 @@ async def run_train_daily(
     end_d = _date.fromisoformat(end_date) if end_date else datetime.now(UTC).date() - timedelta(days=1)
     start_d = _date.fromisoformat(start_date) if start_date else _date(2024, 1, 1)
 
-    print(f"[{station.station_id}] Fetching NWS CLI + Open-Meteo archive ({start_d} to {end_d})...", flush=True)
+    print(
+        f"[{station.station_id}] Fetching NWS CLI + Open-Meteo Historical Forecast "
+        f"({start_d} to {end_d})...",
+        flush=True,
+    )
     dataset = await fetch_historical_daily_dataset(
         station.station_id,
         start_date=start_d,
         end_date=end_d,
     )
-    print(f"[{station.station_id}] Loaded {len(dataset.snapshots)} days. Fitting DailyWeatherForecastPipeline...", flush=True)
+    print(
+        f"[{station.station_id}] Loaded {len(dataset.snapshots)} days. "
+        f"Evaluating holdout & fitting DailyWeatherForecastPipeline...",
+        flush=True,
+    )
+
+    realized = np.asarray(dataset.realized_cli_highs, dtype=np.float64)
     adjuster = NWSCLIBiasAdjuster(default_high_bias_f=dataset.empirical_cli_bias_f)
+
+    # Chronological 70/30 out-of-sample evaluation vs. raw multi-model Gaussian benchmark
+    oof_metrics: dict[str, float | None] = {}
+    if len(dataset.snapshots) >= 60:
+        split = int(0.70 * len(dataset.snapshots))
+        train_snaps = dataset.snapshots[:split]
+        val_snaps = dataset.snapshots[split:]
+        val_y = realized[split:]
+        train_diffs = realized[:split] - np.array(
+            [s.baseline_daily_forecast for s in train_snaps], dtype=np.float64
+        )
+        tr_bias = float(np.mean(train_diffs))
+        tr_std = max(0.8, float(np.std(train_diffs - tr_bias)))
+
+        eval_pipe = DailyWeatherForecastPipeline(
+            cli_bias_adjuster=NWSCLIBiasAdjuster(default_high_bias_f=tr_bias)
+        )
+        eval_pipe.fit(train_snaps, realized[:split], fit_ensemble_weights=True)
+
+        deltas_arr = np.asarray(eval_pipe.deltas, dtype=np.float64)
+        model_surv_rows: list[np.ndarray] = []
+        bench_surv_rows: list[np.ndarray] = []
+        model_pmf_rows: list[np.ndarray] = []
+        bench_pmf_rows: list[np.ndarray] = []
+        val_y_deltas: list[float] = []
+        for s, y_cli in zip(val_snaps, val_y, strict=True):
+            ref = s.baseline_daily_forecast
+            dist_m = eval_pipe.predict_distribution(s, apply_truncation=False)
+            dist_b = GaussianBenchmarkAdapter(
+                mean=ref + tr_bias,
+                std=max(tr_std, s.nbm_daily_std),
+                continuity_correction=0.5,
+                source_name="daily_nwp_gaussian",
+            ).to_distribution(event_id=s.event_id, reference_value=ref, deltas=eval_pipe.deltas)
+            model_surv_rows.append(np.asarray(dist_m.survival_probs, dtype=np.float64))
+            bench_surv_rows.append(np.asarray(dist_b.survival_probs, dtype=np.float64))
+            model_pmf_rows.append(np.asarray(dist_m.pmf_probs, dtype=np.float64))
+            bench_pmf_rows.append(np.asarray(dist_b.pmf_probs, dtype=np.float64))
+            val_y_deltas.append(float(y_cli - ref))
+
+        y_d_arr = np.asarray(val_y_deltas, dtype=np.float64)
+        m_surv = np.vstack(model_surv_rows)
+        b_surv = np.vstack(bench_surv_rows)
+        m_pmf = np.vstack(model_pmf_rows)
+        b_pmf = np.vstack(bench_pmf_rows)
+        m_brier, _ = brier_score(m_surv, deltas_arr, y_d_arr)
+        b_brier, _ = brier_score(b_surv, deltas_arr, y_d_arr)
+        m_crps = crps_discrete(m_pmf, deltas_arr, y_d_arr)
+        b_crps = crps_discrete(b_pmf, deltas_arr, y_d_arr)
+        bss = (1.0 - m_brier / b_brier) if b_brier > 1e-12 else None
+        oof_metrics = {
+            "n_val": float(len(val_snaps)),
+            "model_brier": round(m_brier, 4),
+            "bench_brier": round(b_brier, 4),
+            "bss_vs_nwp": round(bss, 4) if bss is not None else None,
+            "model_crps": round(m_crps, 4),
+            "bench_crps": round(b_crps, 4),
+        }
+
     pipeline = DailyWeatherForecastPipeline(cli_bias_adjuster=adjuster)
     pipeline.fit(
         dataset.snapshots,
-        np.asarray(dataset.realized_cli_highs, dtype=np.float64),
+        realized,
         fit_ensemble_weights=True,
     )
 
-    out_dir = Path(model_dir) if model_dir else Path("models") / f"{station.station_id}_daily"
+    out_dir = Path(model_dir or "models") / f"{station.station_id}_daily"
     out_dir.mkdir(parents=True, exist_ok=True)
     with (out_dir / "daily_pipeline.pkl").open("wb") as f:
         pickle.dump(pipeline, f)
 
     meta = {
         "station_id": station.station_id,
+        "source": dataset.source,
         "start_date": start_d.isoformat(),
         "end_date": end_d.isoformat(),
         "n_days": len(dataset.snapshots),
         "empirical_cli_bias_f": dataset.empirical_cli_bias_f,
         "empirical_residual_std_f": dataset.empirical_residual_std_f,
+        "per_model_stats": dataset.per_model_stats,
+        "oof_metrics": oof_metrics,
         "ensemble_weights": pipeline.ensemble.weights,
         "trained_at": datetime.now(UTC).isoformat(),
     }
     (out_dir / "metadata.json").write_text(_json.dumps(meta, indent=2), encoding="utf-8")
 
     print(f"=== Trained Per-Station Daily Model: {station.station_id} ===")
-    print(f"Source      : IEM NWS CLI + Open-Meteo archive ({start_d} to {end_d}, {len(dataset.snapshots)} days)")
+    print(f"Source      : {dataset.source} ({start_d} to {end_d}, {len(dataset.snapshots)} days)")
     print(f"Saved to    : {out_dir}")
-    print(f"CLI Bias    : {dataset.empirical_cli_bias_f:+.3f}°F | Residual Std: {dataset.empirical_residual_std_f:.3f}°F")
+    print(
+        f"CLI Bias    : {dataset.empirical_cli_bias_f:+.3f}°F | "
+        f"Residual Std: {dataset.empirical_residual_std_f:.3f}°F"
+    )
+    if dataset.per_model_stats:
+        print("Per-Model   :")
+        for m_name, st in dataset.per_model_stats.items():
+            print(
+                f"  {m_name:<18s} n={int(st['n']):4d} | "
+                f"bias={st['bias_f']:+.2f}°F | std={st['std_f']:.2f}°F | rmse={st['rmse_f']:.2f}°F"
+            )
+    if oof_metrics:
+        print(
+            f"OOF (n={int(oof_metrics['n_val'] or 0)}) : "
+            f"Brier={oof_metrics['model_brier']} (NWP={oof_metrics['bench_brier']}, "
+            f"BSS={oof_metrics['bss_vs_nwp']}) | "
+            f"CRPS={oof_metrics['model_crps']} (NWP={oof_metrics['bench_crps']})"
+        )
     print(f"Weights     : {pipeline.ensemble.weights}")
 
 
@@ -1297,6 +1388,7 @@ def main() -> None:
                 poll_interval=args.poll_interval,
                 config=config,
                 shadow_log_path=daily_log or None,
+                model_dir=args.model_dir,
             )
         )
     elif args.command == "live-snipe":

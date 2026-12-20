@@ -269,6 +269,15 @@ class OpenMeteoMultiModelDailyClient:
         )
 
 
+OPEN_METEO_HISTORICAL_FORECAST_URL = "https://historical-forecast-api.open-meteo.com/v1/forecast"
+MULTI_MODEL_NAMES: tuple[str, ...] = (
+    "ncep_hrrr_conus",
+    "ncep_nbm_conus",
+    "ecmwf_ifs025",
+    "gfs_seamless",
+)
+
+
 class HistoricalDailyDataset(BaseModel):
     """Aligned historical daily snapshots and realized NWS CLI highs for training."""
 
@@ -281,6 +290,8 @@ class HistoricalDailyDataset(BaseModel):
     realized_cli_highs: list[float]
     empirical_cli_bias_f: float
     empirical_residual_std_f: float
+    per_model_stats: dict[str, dict[str, float]] = Field(default_factory=dict)
+    source: str = "IEM NWS CLI + Open-Meteo Historical Forecast API (multi-model NWP)"
 
 
 async def fetch_historical_daily_dataset(
@@ -289,8 +300,9 @@ async def fetch_historical_daily_dataset(
     end_date: date,
     cli_client: IEMNWSCLIClient | None = None,
     http_client: httpx.AsyncClient | None = None,
+    forecast_url: str = OPEN_METEO_HISTORICAL_FORECAST_URL,
 ) -> HistoricalDailyDataset:
-    """Fetch NWS CLI daily highs + Open-Meteo archive daily highs for training."""
+    """Fetch NWS CLI daily highs + Open-Meteo Historical Forecast multi-model NWP daily highs."""
     station = resolve_station(station_or_series)
     if station.daily_cli_station_id:
         station = resolve_station(station.daily_cli_station_id)
@@ -303,47 +315,95 @@ async def fetch_historical_daily_dataset(
             if rec.high_f is not None and start_date <= rec.trade_date <= end_date:
                 cli_by_date[rec.trade_date] = rec.high_f
 
-    archive_url = "https://archive-api.open-meteo.com/v1/archive"
     params = {
         "latitude": f"{station.latitude:.4f}",
         "longitude": f"{station.longitude:.4f}",
         "start_date": start_date.isoformat(),
         "end_date": end_date.isoformat(),
         "daily": "temperature_2m_max,temperature_2m_min",
+        "models": ",".join(MULTI_MODEL_NAMES),
         "temperature_unit": "fahrenheit",
         "timezone": "auto",
     }
     if http_client is not None:
-        resp = await http_client.get(archive_url, params=params)
+        resp = await http_client.get(forecast_url, params=params)
     else:
         async with httpx.AsyncClient(timeout=30.0, headers=DEFAULT_HTTP_HEADERS) as client:
-            resp = await client.get(archive_url, params=params)
+            resp = await client.get(forecast_url, params=params)
     resp.raise_for_status()
     payload = resp.json()
     daily = payload.get("daily") if isinstance(payload, dict) else None
     if not isinstance(daily, dict):
-        raise ValueError("Open-Meteo archive payload missing 'daily' object")
+        raise ValueError("Open-Meteo historical forecast payload missing 'daily' object")
 
     dates_raw = daily.get("time") or []
-    tmax_raw = daily.get("temperature_2m_max") or []
-    tmin_raw = daily.get("temperature_2m_min") or []
 
-    snapshots: list[DailyFeatureSnapshot] = []
-    realized: list[float] = []
+    def _model_val(prefix: str, suffix: str, idx: int) -> float | None:
+        arr = daily.get(f"{prefix}_{suffix}")
+        if isinstance(arr, list) and idx < len(arr) and arr[idx] is not None:
+            return round(float(arr[idx]), 2)
+        return None
+
+    rows: list[tuple[date, float, dict[str, float | None], float]] = []
     diffs: list[float] = []
+    per_model_diffs: dict[str, list[float]] = {m: [] for m in MULTI_MODEL_NAMES}
 
     for i, d_str in enumerate(dates_raw):
-        if i >= len(tmax_raw) or tmax_raw[i] is None:
-            continue
         td = date.fromisoformat(str(d_str)[:10])
         cli_high = cli_by_date.get(td)
         if cli_high is None:
             continue
-        tmax_f = float(tmax_raw[i])
-        tmin_f = (
-            float(tmin_raw[i]) if i < len(tmin_raw) and tmin_raw[i] is not None else tmax_f - 10.0
+
+        model_maxes: dict[str, float | None] = {
+            m: _model_val("temperature_2m_max", m, i) for m in MULTI_MODEL_NAMES
+        }
+        avail_maxes = [v for v in model_maxes.values() if v is not None]
+        if not avail_maxes:
+            continue
+
+        consensus_max = round(float(np.mean(avail_maxes)), 2)
+        diffs.append(cli_high - consensus_max)
+        for m, val in model_maxes.items():
+            if val is not None:
+                per_model_diffs[m].append(cli_high - val)
+
+        avail_mins = [
+            v
+            for m in MULTI_MODEL_NAMES
+            if (v := _model_val("temperature_2m_min", m, i)) is not None
+        ]
+        tmin_f = round(float(np.mean(avail_mins)), 2) if avail_mins else consensus_max - 10.0
+
+        rows.append((td, cli_high, model_maxes, tmin_f))
+
+    if len(rows) < 30:
+        raise RuntimeError(
+            f"Insufficient aligned daily records for {station.station_id}: {len(rows)} < 30"
         )
-        diffs.append(cli_high - tmax_f)
+
+    emp_bias = float(np.mean(diffs))
+    emp_std = max(0.8, float(np.std(np.array(diffs) - emp_bias)))
+    bias_mag = abs(emp_bias)
+
+    per_model_stats: dict[str, dict[str, float]] = {}
+    for m, m_diffs in per_model_diffs.items():
+        if m_diffs:
+            arr = np.asarray(m_diffs, dtype=np.float64)
+            m_bias = float(np.mean(arr))
+            m_std = float(np.std(arr - m_bias))
+            per_model_stats[m] = {
+                "n": float(len(m_diffs)),
+                "bias_f": round(m_bias, 3),
+                "std_f": round(m_std, 3),
+                "rmse_f": round(float(np.sqrt(np.mean(arr**2))), 3),
+            }
+
+    snapshots: list[DailyFeatureSnapshot] = []
+    realized: list[float] = []
+    for td, cli_high, model_maxes, tmin_f in rows:
+        avail_maxes = [v for v in model_maxes.values() if v is not None]
+        consensus_max = round(float(np.mean(avail_maxes)), 2)
+        spread_std = float(np.std(avail_maxes)) if len(avail_maxes) >= 2 else 0.0
         snapshots.append(
             DailyFeatureSnapshot(
                 event_id=f"{station.kalshi_daily_high_series or station.station_id}-{td.isoformat()}",
@@ -353,27 +413,20 @@ async def fetch_historical_daily_dataset(
                 target_type=DailyTargetType.DAILY_HIGH,
                 latitude=station.latitude,
                 longitude=station.longitude,
-                baseline_daily_forecast=tmax_f,
-                hrrr_daily_forecast=tmax_f,
-                nbm_daily_forecast=tmax_f,
-                nbm_daily_std=2.2,
-                ecmwf_daily_forecast=tmax_f,
-                gfs_daily_forecast=tmax_f,
+                baseline_daily_forecast=consensus_max,
+                hrrr_daily_forecast=model_maxes["ncep_hrrr_conus"],
+                nbm_daily_forecast=model_maxes["ncep_nbm_conus"],
+                nbm_daily_std=max(emp_std, spread_std),
+                ecmwf_daily_forecast=model_maxes["ecmwf_ifs025"],
+                gfs_daily_forecast=model_maxes["gfs_seamless"],
                 current_temp=tmin_f,
                 observed_extreme_so_far=tmin_f,
                 hours_remaining_in_day=12.0,
-                cli_peak_bias_f=0.7,
+                cli_peak_bias_f=bias_mag,
             )
         )
         realized.append(cli_high)
 
-    if len(snapshots) < 30:
-        raise RuntimeError(
-            f"Insufficient aligned daily records for {station.station_id}: {len(snapshots)} < 30"
-        )
-
-    emp_bias = float(np.mean(diffs))
-    emp_std = max(0.8, float(np.std(np.array(diffs) - emp_bias)))
     return HistoricalDailyDataset(
         station_id=station.station_id,
         start_date=start_date,
@@ -382,4 +435,5 @@ async def fetch_historical_daily_dataset(
         realized_cli_highs=realized,
         empirical_cli_bias_f=round(emp_bias, 3),
         empirical_residual_std_f=round(emp_std, 3),
+        per_model_stats=per_model_stats,
     )
