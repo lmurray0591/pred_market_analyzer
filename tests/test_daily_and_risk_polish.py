@@ -423,3 +423,38 @@ def test_correlated_pmf_risk_limits_cap_stacked_rungs_and_recognize_hedges() -> 
     )
     assert res_74_short.approved
     assert res_74_short.approved_quantity == 50
+
+
+def test_weighted_daily_consensus_deduplicates_gfs_and_downweights_noisy_models() -> None:
+    from src.data.daily_feeds import (
+        compute_weighted_daily_consensus,
+        fit_model_weights_and_biases,
+    )
+
+    klax_stats = {
+        "ncep_hrrr_conus": {"n": 1082.0, "bias_f": 0.467, "std_f": 1.097, "rmse_f": 1.192},
+        "ncep_nbm_conus": {"n": 796.0, "bias_f": 3.530, "std_f": 2.168, "rmse_f": 4.143},
+        "ecmwf_ifs025": {"n": 746.0, "bias_f": -5.278, "std_f": 5.365, "rmse_f": 7.526},
+        "gfs_seamless": {"n": 1082.0, "bias_f": 0.467, "std_f": 1.097, "rmse_f": 1.192},
+    }
+    biases, weights = fit_model_weights_and_biases(klax_stats)
+    assert "gfs_seamless" not in weights
+    assert set(weights.keys()) == {"ncep_hrrr_conus", "ncep_nbm_conus", "ecmwf_ifs025"}
+    assert sum(weights.values()) == pytest.approx(1.0, abs=1e-3)
+    assert weights["ncep_hrrr_conus"] > 0.70
+    assert weights["ecmwf_ifs025"] < 0.05
+
+    # If every model hits its exact historical bias, weighted consensus recovers the true CLI high (70.0)
+    mean_f, spread_f = compute_weighted_daily_consensus(
+        {
+            "ncep_hrrr_conus": 70.0 - 0.467,
+            "ncep_nbm_conus": 70.0 - 3.530,
+            "ecmwf_ifs025": 70.0 + 5.278,
+            "gfs_seamless": 99.0,  # ignored because gfs_seamless is deduplicated
+        },
+        model_biases_f=biases,
+        model_weights=weights,
+    )
+    assert mean_f == pytest.approx(70.0, abs=0.02)
+    assert spread_f == pytest.approx(0.0, abs=0.02)
+

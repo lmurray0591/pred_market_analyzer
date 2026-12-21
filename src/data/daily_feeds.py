@@ -276,6 +276,74 @@ MULTI_MODEL_NAMES: tuple[str, ...] = (
     "ecmwf_ifs025",
     "gfs_seamless",
 )
+# Exclude gfs_seamless from consensus weighting: Open-Meteo embeds HRRR in short-lead US
+# gfs_seamless forecasts, making it identical to ncep_hrrr_conus and double-counting HRRR.
+CONSENSUS_MODEL_NAMES: tuple[str, ...] = (
+    "ncep_hrrr_conus",
+    "ncep_nbm_conus",
+    "ecmwf_ifs025",
+)
+
+
+def fit_model_weights_and_biases(
+    per_model_stats: dict[str, dict[str, float]],
+    model_names: tuple[str, ...] = CONSENSUS_MODEL_NAMES,
+    min_std_f: float = 0.5,
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Compute per-model signed bias (CLI - model) and inverse-variance weights."""
+    biases: dict[str, float] = {}
+    inv_vars: dict[str, float] = {}
+    for m in model_names:
+        st = per_model_stats.get(m)
+        if not st or st.get("n", 0.0) <= 0.0:
+            continue
+        biases[m] = round(float(st["bias_f"]), 3)
+        std_val = max(float(st["std_f"]), min_std_f)
+        inv_vars[m] = 1.0 / (std_val * std_val)
+
+    total = sum(inv_vars.values())
+    if total <= 0.0:
+        return biases, {}
+    weights = {m: round(v / total, 4) for m, v in inv_vars.items()}
+    return biases, weights
+
+
+def compute_weighted_daily_consensus(
+    model_maxes: dict[str, float | None],
+    model_biases_f: dict[str, float] | None = None,
+    model_weights: dict[str, float] | None = None,
+    model_names: tuple[str, ...] = CONSENSUS_MODEL_NAMES,
+) -> tuple[float, float]:
+    """Return (weighted_bias_corrected_mean_f, weighted_spread_std_f)."""
+    biases = model_biases_f or {}
+    weights = model_weights or {}
+
+    vals: list[float] = []
+    ws: list[float] = []
+    for m in model_names:
+        raw = model_maxes.get(m)
+        if raw is None:
+            continue
+        w = float(weights.get(m, 1.0)) if weights else 1.0
+        if w <= 0.0:
+            continue
+        vals.append(float(raw) + float(biases.get(m, 0.0)))
+        ws.append(w)
+
+    if not vals:
+        fallback = [float(v) for v in model_maxes.values() if v is not None]
+        if not fallback:
+            raise ValueError("No valid daily model forecasts available for consensus")
+        return round(float(np.mean(fallback)), 2), float(np.std(fallback)) if len(fallback) >= 2 else 0.0
+
+    w_arr = np.asarray(ws, dtype=np.float64)
+    w_arr = w_arr / np.sum(w_arr)
+    v_arr = np.asarray(vals, dtype=np.float64)
+    mean_val = float(np.sum(w_arr * v_arr))
+    spread_std = (
+        float(np.sqrt(np.sum(w_arr * (v_arr - mean_val) ** 2))) if len(v_arr) >= 2 else 0.0
+    )
+    return round(mean_val, 2), round(spread_std, 3)
 
 
 class HistoricalDailyDataset(BaseModel):
@@ -291,6 +359,8 @@ class HistoricalDailyDataset(BaseModel):
     empirical_cli_bias_f: float
     empirical_residual_std_f: float
     per_model_stats: dict[str, dict[str, float]] = Field(default_factory=dict)
+    model_biases_f: dict[str, float] = Field(default_factory=dict)
+    model_weights: dict[str, float] = Field(default_factory=dict)
     source: str = "IEM NWS CLI + Open-Meteo Historical Forecast API (multi-model NWP)"
 
 
@@ -345,7 +415,6 @@ async def fetch_historical_daily_dataset(
         return None
 
     rows: list[tuple[date, float, dict[str, float | None], float]] = []
-    diffs: list[float] = []
     per_model_diffs: dict[str, list[float]] = {m: [] for m in MULTI_MODEL_NAMES}
 
     for i, d_str in enumerate(dates_raw):
@@ -357,22 +426,20 @@ async def fetch_historical_daily_dataset(
         model_maxes: dict[str, float | None] = {
             m: _model_val("temperature_2m_max", m, i) for m in MULTI_MODEL_NAMES
         }
-        avail_maxes = [v for v in model_maxes.values() if v is not None]
-        if not avail_maxes:
+        if not any(model_maxes.get(m) is not None for m in CONSENSUS_MODEL_NAMES):
             continue
 
-        consensus_max = round(float(np.mean(avail_maxes)), 2)
-        diffs.append(cli_high - consensus_max)
         for m, val in model_maxes.items():
             if val is not None:
                 per_model_diffs[m].append(cli_high - val)
 
         avail_mins = [
             v
-            for m in MULTI_MODEL_NAMES
+            for m in CONSENSUS_MODEL_NAMES
             if (v := _model_val("temperature_2m_min", m, i)) is not None
         ]
-        tmin_f = round(float(np.mean(avail_mins)), 2) if avail_mins else consensus_max - 10.0
+        avail_maxes = [v for m in CONSENSUS_MODEL_NAMES if (v := model_maxes.get(m)) is not None]
+        tmin_f = round(float(np.mean(avail_mins)), 2) if avail_mins else float(np.mean(avail_maxes)) - 10.0
 
         rows.append((td, cli_high, model_maxes, tmin_f))
 
@@ -380,10 +447,6 @@ async def fetch_historical_daily_dataset(
         raise RuntimeError(
             f"Insufficient aligned daily records for {station.station_id}: {len(rows)} < 30"
         )
-
-    emp_bias = float(np.mean(diffs))
-    emp_std = max(0.8, float(np.std(np.array(diffs) - emp_bias)))
-    bias_mag = abs(emp_bias)
 
     per_model_stats: dict[str, dict[str, float]] = {}
     for m, m_diffs in per_model_diffs.items():
@@ -398,12 +461,24 @@ async def fetch_historical_daily_dataset(
                 "rmse_f": round(float(np.sqrt(np.mean(arr**2))), 3),
             }
 
+    model_biases_f, model_weights = fit_model_weights_and_biases(per_model_stats)
+
+    weighted_diffs: list[float] = []
+    weighted_rows: list[tuple[date, float, dict[str, float | None], float, float, float]] = []
+    for td, cli_high, model_maxes, tmin_f in rows:
+        w_mean, w_spread = compute_weighted_daily_consensus(
+            model_maxes, model_biases_f=model_biases_f, model_weights=model_weights
+        )
+        weighted_diffs.append(cli_high - w_mean)
+        weighted_rows.append((td, cli_high, model_maxes, tmin_f, w_mean, w_spread))
+
+    emp_bias = float(np.mean(weighted_diffs))
+    emp_std = max(0.8, float(np.std(np.array(weighted_diffs) - emp_bias)))
+    bias_mag = abs(emp_bias)
+
     snapshots: list[DailyFeatureSnapshot] = []
     realized: list[float] = []
-    for td, cli_high, model_maxes, tmin_f in rows:
-        avail_maxes = [v for v in model_maxes.values() if v is not None]
-        consensus_max = round(float(np.mean(avail_maxes)), 2)
-        spread_std = float(np.std(avail_maxes)) if len(avail_maxes) >= 2 else 0.0
+    for td, cli_high, model_maxes, tmin_f, w_mean, w_spread in weighted_rows:
         snapshots.append(
             DailyFeatureSnapshot(
                 event_id=f"{station.kalshi_daily_high_series or station.station_id}-{td.isoformat()}",
@@ -413,10 +488,10 @@ async def fetch_historical_daily_dataset(
                 target_type=DailyTargetType.DAILY_HIGH,
                 latitude=station.latitude,
                 longitude=station.longitude,
-                baseline_daily_forecast=consensus_max,
+                baseline_daily_forecast=w_mean,
                 hrrr_daily_forecast=model_maxes["ncep_hrrr_conus"],
                 nbm_daily_forecast=model_maxes["ncep_nbm_conus"],
-                nbm_daily_std=max(emp_std, spread_std),
+                nbm_daily_std=max(emp_std, w_spread),
                 ecmwf_daily_forecast=model_maxes["ecmwf_ifs025"],
                 gfs_daily_forecast=model_maxes["gfs_seamless"],
                 current_temp=tmin_f,
@@ -436,4 +511,6 @@ async def fetch_historical_daily_dataset(
         empirical_cli_bias_f=round(emp_bias, 3),
         empirical_residual_std_f=round(emp_std, 3),
         per_model_stats=per_model_stats,
+        model_biases_f=model_biases_f,
+        model_weights=model_weights,
     )

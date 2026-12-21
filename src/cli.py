@@ -1013,22 +1013,46 @@ async def run_daily_dry_run(
         if daily_pkl.exists():
             import pickle
 
+            from src.data.daily_feeds import compute_weighted_daily_consensus
+
             with daily_pkl.open("rb") as f:
                 daily_pipeline = pickle.load(f)
             emp_bias = daily_snap.cli_peak_bias_f
             emp_std = daily_snap.nbm_daily_std
+            model_biases_f: dict[str, float] = {}
+            model_weights: dict[str, float] = {}
             if daily_meta_path.exists():
                 import json as _json
 
                 meta = _json.loads(daily_meta_path.read_text(encoding="utf-8"))
                 emp_bias = float(meta.get("empirical_cli_bias_f", emp_bias))
                 emp_std = float(meta.get("empirical_residual_std_f", emp_std))
-            daily_snap = daily_snap.model_copy(
-                update={
-                    "cli_peak_bias_f": abs(emp_bias),
-                    "nbm_daily_std": max(emp_std, daily_snap.nbm_daily_std),
-                }
-            )
+                raw_biases = meta.get("model_biases_f")
+                raw_weights = meta.get("model_weights")
+                if isinstance(raw_biases, dict):
+                    model_biases_f = {str(k): float(v) for k, v in raw_biases.items()}
+                if isinstance(raw_weights, dict):
+                    model_weights = {str(k): float(v) for k, v in raw_weights.items()}
+
+            updates: dict[str, float] = {
+                "cli_peak_bias_f": abs(emp_bias),
+                "nbm_daily_std": max(emp_std, daily_snap.nbm_daily_std),
+            }
+            if model_weights:
+                w_mean, w_spread = compute_weighted_daily_consensus(
+                    {
+                        "ncep_hrrr_conus": fcst.hrrr_f,
+                        "ncep_nbm_conus": fcst.nbm_f,
+                        "ecmwf_ifs025": fcst.ecmwf_f,
+                        "gfs_seamless": fcst.gfs_f,
+                    },
+                    model_biases_f=model_biases_f,
+                    model_weights=model_weights,
+                )
+                updates["baseline_daily_forecast"] = w_mean
+                updates["nbm_daily_std"] = max(emp_std, w_spread)
+
+            daily_snap = daily_snap.model_copy(update=updates)
             blended_dist = daily_pipeline.predict_distribution(daily_snap, apply_truncation=True)
             adj_mean = daily_snap.baseline_daily_forecast + emp_bias
             model_tag = f"TRAINED DAILY ({daily_model_dir})"
@@ -1284,6 +1308,8 @@ async def run_train_daily(
         "empirical_cli_bias_f": dataset.empirical_cli_bias_f,
         "empirical_residual_std_f": dataset.empirical_residual_std_f,
         "per_model_stats": dataset.per_model_stats,
+        "model_biases_f": dataset.model_biases_f,
+        "model_weights": dataset.model_weights,
         "oof_metrics": oof_metrics,
         "ensemble_weights": pipeline.ensemble.weights,
         "trained_at": datetime.now(UTC).isoformat(),
@@ -1300,9 +1326,12 @@ async def run_train_daily(
     if dataset.per_model_stats:
         print("Per-Model   :")
         for m_name, st in dataset.per_model_stats.items():
+            w_val = dataset.model_weights.get(m_name)
+            w_str = f" | w={w_val:.3f}" if w_val is not None else " | w=0.000 (dedup)"
             print(
                 f"  {m_name:<18s} n={int(st['n']):4d} | "
-                f"bias={st['bias_f']:+.2f}°F | std={st['std_f']:.2f}°F | rmse={st['rmse_f']:.2f}°F"
+                f"bias={st['bias_f']:+.2f}°F | std={st['std_f']:.2f}°F | "
+                f"rmse={st['rmse_f']:.2f}°F{w_str}"
             )
     if oof_metrics:
         print(
