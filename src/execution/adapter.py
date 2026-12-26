@@ -725,7 +725,11 @@ class KalshiAdapter(ExchangeAdapter):
             cap_s = m.get("cap_strike")
 
             if strike_type == "greater" and floor_s is not None:
-                threshold = _normalize_kalshi_threshold(float(floor_s))
+                floor_f = float(floor_s)
+                if abs(floor_f - round(floor_f)) < 1e-6:
+                    threshold = float(round(floor_f)) + 1.0
+                else:
+                    threshold = _normalize_kalshi_threshold(floor_f)
                 contract_type = ContractType.AT_OR_ABOVE
                 upper_threshold: float | None = None
             elif (
@@ -738,9 +742,13 @@ class KalshiAdapter(ExchangeAdapter):
                 contract_type = ContractType.BETWEEN
                 upper_threshold = float(cap_s)
             elif include_brackets and strike_type == "less" and cap_s is not None:
-                threshold = float(cap_s)
+                cap_f = float(cap_s)
+                if abs(cap_f - round(cap_f)) < 1e-6:
+                    threshold = float(round(cap_f)) - 1.0
+                else:
+                    threshold = cap_f
                 contract_type = ContractType.AT_OR_BELOW
-                upper_threshold = float(cap_s)
+                upper_threshold = threshold
             else:
                 continue
 
