@@ -55,14 +55,18 @@ dev = [
 
 [project.scripts]
 pred-market-sniper = "src.cli:main"
+pred-market-arb = "arbitrage.cli:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src"]
+packages = ["src", "arbitrage"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "arbitrage/tests"]
 asyncio_mode = "auto"
 addopts = "-v --tb=short"
+markers = [
+    "live: opt-in live network smoke tests (public reads & authenticated dry-run only; never places live orders)",
+]
 
 [tool.ruff]
 line-length = 100
