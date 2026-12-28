@@ -37,7 +37,7 @@ class ArbConfig(BaseModel):
     polymarket_us_gateway_url: str = "https://gateway.polymarket.us"
     polymarket_us_api_url: str = "https://api.polymarket.us"
     the_odds_api_base_url: str = "https://api.the-odds-api.com/v4"
-    sharpapi_base_url: str = "https://api.sharpapi.io/v1"
+    sharpapi_base_url: str = "https://api.sharpapi.io/api/v1"
 
     # Bankroll & risk sizing
     bankroll_usd: float = Field(default=500.0, gt=0.0)
