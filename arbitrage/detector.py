@@ -214,8 +214,42 @@ def detect_ev_signals(
         if best_sig is not None:
             signals.append(best_sig)
 
-    signals.sort(key=lambda s: s.net_edge, reverse=True)
-    return signals
+    # Deduplicate mirror-side bets backing the exact same outcome on the same venue & event
+    # (e.g., Kalshi BUF BUY_YES vs MIA BUY_NO, or Polymarket US LONG BUY_YES vs SHORT BUY_NO).
+    deduped: dict[tuple[Venue, str, str], EvSignal] = {}
+    for sig in signals:
+        ev = sig.event
+        if sig.target_side == "BUY_YES":
+            backed_entity = ev.outcome_entity_id
+        elif ev.home_entity_id and ev.away_entity_id:
+            if ev.outcome_entity_id == ev.home_entity_id:
+                backed_entity = ev.away_entity_id
+            elif ev.outcome_entity_id == ev.away_entity_id:
+                backed_entity = ev.home_entity_id
+            else:
+                backed_entity = f"not:{ev.outcome_entity_id}"
+        else:
+            backed_entity = f"not:{ev.outcome_entity_id}"
+
+        key = (sig.quote.venue, ev.event_key, backed_entity)
+        existing = deduped.get(key)
+        if existing is None:
+            deduped[key] = sig
+            continue
+        better_edge = sig.net_edge > existing.net_edge + 1e-9
+        tied = abs(sig.net_edge - existing.net_edge) <= 1e-9
+        better_role = (
+            sig.execution_role == ExecutionRole.MAKER
+            and existing.execution_role != ExecutionRole.MAKER
+        )
+        same_role = sig.execution_role == existing.execution_role
+        better_side = sig.target_side == "BUY_YES" and existing.target_side != "BUY_YES"
+        if better_edge or (tied and (better_role or (same_role and better_side))):
+            deduped[key] = sig
+
+    result = list(deduped.values())
+    result.sort(key=lambda s: s.net_edge, reverse=True)
+    return result
 
 
 # ---------------------------------------------------------------------------
